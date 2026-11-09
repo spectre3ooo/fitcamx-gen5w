@@ -148,9 +148,12 @@ public class MainActivity extends Activity {
                     currentDiagDetails = diagDetails;
                     cameraClient.setCameraIp(cameraIp);
                     cameraClient.setSocType(socType, httpPort);
+                    final CameraProfile profile = CameraProfile.fromSsid(WifiBridge.cleanSsid(ssid));
+                    cameraClient.setProfile(profile);
+                    applyProfileToControls(profile);
 
                     String msg = "Connected: " + ssid + " [" + cameraIp + "]";
-                    addDiagLog(msg + " - " + socType.displayName);
+                    addDiagLog(msg + " - " + socType.displayName + " / profile " + profile.displayName);
 
                     if (tvWifiStatus != null) {
                         tvWifiStatus.setText(msg);
@@ -190,7 +193,7 @@ public class MainActivity extends Activity {
                 }
             });
 
-            // Start connecting to CAR_CAM_
+            // Start connecting to a known dashcam SSID (FITCAMX / VIOFO, see CameraProfile)
             wifiBridge.connectToDashcam();
             checkUsbStatus();
         } catch (Throwable t) {
@@ -207,6 +210,19 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Enable or disable controls whose camera commands are only verified for some profiles. */
+    private void applyProfileToControls(CameraProfile profile) {
+        if (btnCameraRes != null) {
+            btnCameraRes.setEnabled(profile.supportsResolutionToggle);
+            if (!profile.supportsResolutionToggle) {
+                btnCameraRes.setText("Rec: set on camera");
+            }
+        }
+        if (btnEmergencyLock != null) {
+            btnEmergencyLock.setEnabled(profile.supportsEmergencyLock);
+        }
+    }
+
     private void syncCameraSettings() {
         cameraClient.queryCameraStatus(new CameraClient.Callback<String>() {
             @Override
@@ -218,7 +234,11 @@ public class MainActivity extends Activity {
                         try {
                             // 1. Check Movie Resolution (cmd=2002: 0=4K UHD, 1=1080P FHD)
                             Matcher m2002 = Pattern.compile("(?i)<Cmd>2002</Cmd>\\s*<Status>(\\d+)</Status>").matcher(xml);
-                            if (m2002.find()) {
+                            if (!cameraClient.getProfile().supportsResolutionToggle) {
+                                if (m2002.find()) {
+                                    DebugLogger.log("MAIN", cameraClient.getProfile().displayName + " reports cmd=2002 index=" + m2002.group(1) + " (mapping unverified, toggle disabled)");
+                                }
+                            } else if (m2002.find()) {
                                 int resStatus = Integer.parseInt(m2002.group(1));
                                 is1080pMode = (resStatus == 1);
                                 if (!is1080pMode && resStatus > 0) {
@@ -464,13 +484,13 @@ public class MainActivity extends Activity {
                 cameraClient.emergencyLock(new CameraClient.Callback<Boolean>() {
                     @Override
                     public void onSuccess(Boolean result) {
-                        btnEmergencyLock.setEnabled(true);
+                        btnEmergencyLock.setEnabled(cameraClient.getProfile().supportsEmergencyLock);
                         addDiagLog("Emergency lock: current clip flagged in RO/Emergency folder");
                         Toast.makeText(MainActivity.this, "Current clip locked to Emergency folder", Toast.LENGTH_LONG).show();
                     }
                     @Override
                     public void onError(Exception error) {
-                        btnEmergencyLock.setEnabled(true);
+                        btnEmergencyLock.setEnabled(cameraClient.getProfile().supportsEmergencyLock);
                         addDiagLog("Lock failed: " + error.getMessage());
                         Toast.makeText(MainActivity.this, "Lock failed: " + error.getMessage(), Toast.LENGTH_SHORT).show();
                     }
@@ -1497,6 +1517,10 @@ public class MainActivity extends Activity {
                 holder.tvLockBadge.setVisibility(View.VISIBLE);
                 holder.tvLockBadge.setText("LOCKED");
                 holder.tvLockBadge.setBackgroundColor(getResources().getColor(R.color.accent_red));
+            } else if (clip.isParking) {
+                holder.tvLockBadge.setVisibility(View.VISIBLE);
+                holder.tvLockBadge.setText("PARKING");
+                holder.tvLockBadge.setBackgroundColor(getResources().getColor(R.color.accent_gold));
             } else {
                 holder.tvLockBadge.setVisibility(View.GONE);
             }

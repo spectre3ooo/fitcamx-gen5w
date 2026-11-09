@@ -22,6 +22,14 @@ public class XmlListParser {
     private static final Pattern JIELI_REGEX = Pattern.compile("(?i)(?:\"f\"|f)[\\s:=]+[\"']?([A-Za-z0-9_.-]+\\.(?:mp4|mov|avi|ts))[\"']?");
 
     public static List<ClipItem> parseFileList(String rawData) {
+        return parseFileList(rawData, null);
+    }
+
+    /**
+     * @param defaultDir directory to prefix to bare filenames (e.g. "CARDV/MOVIE" or
+     *                   "DCIM/Movie"), or null to leave bare names untouched (JieLi).
+     */
+    public static List<ClipItem> parseFileList(String rawData, String defaultDir) {
         List<ClipItem> items = new ArrayList<ClipItem>();
         if (rawData == null || rawData.trim().isEmpty()) {
             return items;
@@ -79,7 +87,7 @@ public class XmlListParser {
                         if (("File".equalsIgnoreCase(tagName) || "item".equalsIgnoreCase(tagName) || "F".equalsIgnoreCase(tagName)) && currentPath != null) {
                             String lower = currentPath.toLowerCase();
                             if (lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".avi") || lower.endsWith(".ts")) {
-                                items.add(new ClipItem(currentPath, currentSize, currentTime, currentAttr));
+                                items.add(new ClipItem(withDir(currentPath, defaultDir), currentSize, currentTime, currentAttr));
                             }
                             currentPath = null;
                         }
@@ -112,7 +120,7 @@ public class XmlListParser {
                 String fn = m.group(1);
                 if (fn != null && !seen.contains(fn)) {
                     seen.add(fn);
-                    String fullPath = "CARDV/MOVIE/" + fn;
+                    String fullPath = (defaultDir != null ? defaultDir : "CARDV/MOVIE") + "/" + fn;
                     items.add(new ClipItem(fullPath, 0, "", 0));
                 }
             }
@@ -130,5 +138,12 @@ public class XmlListParser {
         });
 
         return items;
+    }
+
+    private static String withDir(String path, String defaultDir) {
+        if (defaultDir == null || path.indexOf('/') >= 0 || path.indexOf('\\') >= 0) {
+            return path;
+        }
+        return defaultDir + "/" + path;
     }
 }

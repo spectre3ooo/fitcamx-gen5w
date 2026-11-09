@@ -42,6 +42,7 @@ public class CameraClient {
     private String cameraIp;
     private SocType socType = SocType.NOVATEK;
     private int httpPort = 80;
+    private volatile CameraProfile profile = CameraProfile.FITCAMX;
     private final Handler mainHandler;
     private final ExecutorService executor;
 
@@ -73,6 +74,15 @@ public class CameraClient {
         this.socType = type;
         this.httpPort = port > 0 ? port : 80;
         Log.i(TAG, "Camera SoC set to: " + type.displayName + " on port " + this.httpPort);
+    }
+
+    public void setProfile(CameraProfile profile) {
+        this.profile = (profile != null) ? profile : CameraProfile.FITCAMX;
+        Log.i(TAG, "Camera profile set to: " + this.profile.displayName);
+    }
+
+    public CameraProfile getProfile() {
+        return profile;
     }
 
     public SocType getSocType() {
@@ -168,6 +178,8 @@ public class CameraClient {
     /**
      * Start live view:
      * 1. Stop recording (cmd=2001&par=0) - MANDATORY on Novatek NT96675, else cmd=2015 returns -13!
+     *    Skipped for profiles with stopRecordingForLiveView=false (VIOFO); they only stop
+     *    recording if cmd=2015 actually answers -13.
      * 2. Stop active live stream (cmd=2015&par=0)
      * 3. Switch Novatek to Video mode (cmd=3001&par=1)
      * 4. Switch camera channel (cmd=3028: 0=front, 1=rear)
@@ -182,14 +194,22 @@ public class CameraClient {
             public void run() {
                 String modeName = (viewMode == VIEW_FRONT) ? "FRONT" : (viewMode == VIEW_REAR ? "REAR" : "DUAL (BOTH)");
                 DebugLogger.log("CAM_LIVE", "Preparing live view for " + modeName + " camera (viewMode=" + viewMode + ") on " + cameraIp);
+                final CameraProfile prof = profile;
+                // Only resume recording at the end if this session actually stopped it.
+                boolean stoppedRecording = false;
                 try {
                     // 1. Stop active recording (cmd=2001&par=0)
                     // Novatek NT96675 cannot start the liveview encoder while recording is in progress.
-                    try {
-                        String r2001 = sendCgiCommand("2001", "0");
-                        DebugLogger.log("CAM_LIVE", "cmd=2001&par=0 (Stop rec) response: " + (r2001 != null ? r2001.trim() : "null"));
-                    } catch (Exception e) {
-                        DebugLogger.log("CAM_LIVE", "cmd=2001&par=0 failed: " + e.getMessage());
+                    if (prof.stopRecordingForLiveView) {
+                        try {
+                            String r2001 = sendCgiCommand("2001", "0");
+                            stoppedRecording = true;
+                            DebugLogger.log("CAM_LIVE", "cmd=2001&par=0 (Stop rec) response: " + (r2001 != null ? r2001.trim() : "null"));
+                        } catch (Exception e) {
+                            DebugLogger.log("CAM_LIVE", "cmd=2001&par=0 failed: " + e.getMessage());
+                        }
+                    } else {
+                        DebugLogger.log("CAM_LIVE", prof.displayName + ": trying live view without stopping loop recording");
                     }
 
                     // 2. Stop live stream encoder if already running
@@ -230,6 +250,7 @@ public class CameraClient {
                         DebugLogger.log("CAM_LIVE", "Liveview start returned -13, re-stopping recording and retrying...");
                         Thread.sleep(300);
                         sendCgiCommand("2001", "0");
+                        stoppedRecording = true;
                         Thread.sleep(200);
                         sendCgiCommand("3001", "1");
                         Thread.sleep(200);
@@ -255,12 +276,14 @@ public class CameraClient {
 
                     // 7. Resume continuous SD card loop recording (cmd=2001&par=1)
                     // The live RTSP stream runs concurrently with SD card loop recording
-                    try {
-                        Thread.sleep(150);
-                        String rRec = sendCgiCommand("2001", "1");
-                        DebugLogger.log("CAM_LIVE", "cmd=2001&par=1 (Resume recording) response: " + (rRec != null ? rRec.trim() : "null"));
-                    } catch (Exception e) {
-                        DebugLogger.log("CAM_LIVE", "cmd=2001&par=1 failed: " + e.getMessage());
+                    if (stoppedRecording || prof.stopRecordingForLiveView) {
+                        try {
+                            Thread.sleep(150);
+                            String rRec = sendCgiCommand("2001", "1");
+                            DebugLogger.log("CAM_LIVE", "cmd=2001&par=1 (Resume recording) response: " + (rRec != null ? rRec.trim() : "null"));
+                        } catch (Exception e) {
+                            DebugLogger.log("CAM_LIVE", "cmd=2001&par=1 failed: " + e.getMessage());
+                        }
                     }
 
                     List<String> candidates = getCandidateStreamUrls(viewMode);
@@ -338,7 +361,7 @@ public class CameraClient {
                     // 4. Primary file list command on Novatek: cmd=3015
                     try {
                         String xml3015 = sendCgiCommand("3015", null);
-                        clips = XmlListParser.parseFileList(xml3015);
+                        clips = XmlListParser.parseFileList(xml3015, profile.defaultMovieDir);
                         diagLog.append("3015: ").append(clips.size()).append(" clips; ");
                         DebugLogger.log("CAM_SD", "cmd=3015 returned " + clips.size() + " clips");
                     } catch (Exception e) {
@@ -350,7 +373,7 @@ public class CameraClient {
                     if (clips.isEmpty()) {
                         try {
                             String xml3035 = sendCgiCommand("3035", null);
-                            clips = XmlListParser.parseFileList(xml3035);
+                            clips = XmlListParser.parseFileList(xml3035, profile.defaultMovieDir);
                             diagLog.append("3035: ").append(clips.size()).append(" clips; ");
                             DebugLogger.log("CAM_SD", "cmd=3035 returned " + clips.size() + " clips");
                         } catch (Exception e) {
@@ -363,7 +386,7 @@ public class CameraClient {
                     if (clips.isEmpty()) {
                         try {
                             String xml3031 = sendCgiCustom("3031", "str", "all");
-                            clips = XmlListParser.parseFileList(xml3031);
+                            clips = XmlListParser.parseFileList(xml3031, profile.defaultMovieDir);
                             diagLog.append("3031: ").append(clips.size()).append(" clips; ");
                             DebugLogger.log("CAM_SD", "cmd=3031 returned " + clips.size() + " clips");
                         } catch (Exception e) {
@@ -464,6 +487,12 @@ public class CameraClient {
         executor.execute(new Runnable() {
             @Override
             public void run() {
+                if (!profile.supportsEmergencyLock) {
+                    DebugLogger.log("CAM_LOCK", "Emergency lock not supported for profile " + profile.displayName);
+                    postError(callback, new Exception("Emergency lock is not yet supported on " + profile.displayName
+                            + " (its lock command has not been verified)"));
+                    return;
+                }
                 try {
                     // 1. Query current recording elapsed time if active
                     try {

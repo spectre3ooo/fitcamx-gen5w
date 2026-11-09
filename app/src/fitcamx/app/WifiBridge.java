@@ -22,13 +22,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.regex.Pattern;
 
 public class WifiBridge {
     private static final String TAG = "FitcamxWifi";
 
     public static final String DEFAULT_PASSWORD = "12345678";
-    private static final Pattern SSID_PATTERN = Pattern.compile("(?i)^(CAR_CAM_|FITCAMX_|CARDV_|CarDV_).*");
 
     // Android AP state constants (hidden in API 19)
     public static final String WIFI_AP_STATE_CHANGED_ACTION = "android.net.wifi.WIFI_AP_STATE_CHANGED";
@@ -816,8 +814,7 @@ public class WifiBridge {
 
     public static boolean isMatchingSsid(String ssid) {
         if (ssid == null) return false;
-        String clean = cleanSsid(ssid);
-        return SSID_PATTERN.matcher(clean).matches();
+        return CameraProfile.isKnownSsid(cleanSsid(ssid));
     }
 
     private void notifyStatus(final String msg) {

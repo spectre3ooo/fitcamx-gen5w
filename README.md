@@ -96,6 +96,20 @@ Designed specifically for **FITCAMX** integrated dashcams (Novatek NT96670 / NT9
 - Default RTSP Port: `554`
 - Default HTTP Control Port: `80` (or `3333` on select firmware revisions)
 
+### VIOFO A129 Family (Experimental, Untested on Hardware)
+The app also recognizes **VIOFO A129** cameras (e.g. A129 Plus Duo, Novatek NT96670) by their `VIOFO-…` / `VIOFO_…` Wi-Fi name. The camera profile (`CameraProfile.java`) is picked from the SSID and changes:
+
+| Behavior | FITCAMX | VIOFO A129 |
+| :--- | :--- | :--- |
+| SD card folder for bare filenames | `CARDV/MOVIE` | `DCIM/Movie` (plus `Parking`, `RO`) |
+| Live view | Stops loop recording first | Keeps recording; stops only if `cmd=2015` returns `-13` |
+| Emergency lock button | `cmd=2001&par=2`, `cmd=2011&par=3` | Disabled (`cmd=2011` is G-sensor sensitivity on VIOFO) |
+| 4K / 1080p toggle | Enabled | Disabled until `cmd=2002` indices are captured |
+
+Parking clips (`DCIM/Movie/Parking`, `…PF.MP4` / `…PR.MP4`) get a **PARKING** badge in the gallery.
+
+To help verify the VIOFO profile, join the camera's Wi-Fi from a laptop and run `python3 tools/viofo_probe.py` (add `--file-list` to include the SD card listing, which briefly pauses recording). Share the saved `viofo_probe_*.txt` output in an issue.
+
 ---
 
 > [!CAUTION]

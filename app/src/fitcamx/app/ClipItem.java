@@ -9,6 +9,7 @@ public class ClipItem implements Serializable {
     public final String timeStr;
     public final boolean isFront;
     public final boolean isLocked;
+    public final boolean isParking; // VIOFO DCIM/Movie/Parking or ..._xxxxPF.MP4 / PR.MP4
 
     public ClipItem(String rawPath, long sizeBytes, String timeStr, int attr) {
         if (rawPath == null) rawPath = "";
@@ -37,6 +38,8 @@ public class ClipItem implements Serializable {
         this.isFront = !isRear;
         // Attr 33 or path containing RO / EMR indicates locked/emergency footage
         this.isLocked = (attr == 33) || clean.contains("/RO/") || clean.contains("/EMR/") || clean.startsWith("RO/") || clean.startsWith("EMR/");
+        this.isParking = clean.contains("/Parking/") || clean.startsWith("Parking/")
+                || upper.matches(".*_\\d+P[FR]\\.(MP4|MOV|TS)$");
     }
 
     public String getFormattedSize() {
