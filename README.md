@@ -124,6 +124,11 @@ On connect, if `cmd=3014` shows the VIOFO not recording (`2001` not `1`), the ap
 #### Hardware H.264 gallery playback
 H.264 clips up to 1920x1088 (the VIOFO rear camera, or a 1080p front setting) play on the head unit's hardware decoder (`OMX.TCC.avcdec`) through `MediaExtractor` / `MediaCodec`, straight to the gallery surface (`HwAvcPlayer.java`). The camera writes H.264 level 5.1, which the Telechips VPU refuses, so every SPS (`csd-0` and in-band) is rewritten to level 4.0 (`AvcSps.java`). Anything else (1440p front, H.265, a codec configure/start failure, no first frame within 10 s) falls back to LibVLC automatically. Long-press **Play** toggles the hardware path.
 
+Front clips that go to LibVLC are probed first with two small HTTP Range reads (the first 64 KB for the mdat size, then the start of the moov at the end of the file; `Mp4Probe.java`). H.264 up to 2560x1600 plays every frame at 1.0x with the loop filter skipped (about 34 fps at 1440p30 on the head unit; 8 s network cache when streamed from the camera, which delivers only about 1.3 MB/s over the hotspot). HEVC, larger or undetected clips keep the keyframe slideshow at 0.33x.
+
+#### Camera Wi-Fi password
+The camera Wi-Fi handover uses a password stored per camera SSID (default `12345678`). In LAN mode the app reads the VIOFO's AP password with `cmd=3029` (read-only) and stores it when the reported SSID starts with `VIOFO` (in station mode 3029 reports the hotspot's SSID instead). If the camera rejects the password, the app asks for it, saves it and retries; Cancel restores the head unit's Wi-Fi. Edit it any time under diagnostics, **More... > Camera Wi-Fi password**. Passwords are never logged or exported.
+
 To move the camera onto the hotspot LAN, see [`tools/hu-viofo-station`](tools/hu-viofo-station/README.md). To capture CGI responses from a laptop on the camera's Wi-Fi, run `python3 tools/viofo_probe.py` (add `--file-list` for the SD card listing, which briefly pauses recording).
 
 #### Linux build and standalone NEMESIS package
