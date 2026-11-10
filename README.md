@@ -96,11 +96,43 @@ Designed specifically for **FITCAMX** integrated dashcams (Novatek NT96670 / NT9
 - Default RTSP Port: `554`
 - Default HTTP Control Port: `80` (or `3333` on select firmware revisions)
 
-### VIOFO A129 Family (Experimental, Untested on Hardware)
-The app also recognizes **VIOFO A129** cameras (e.g. A129 Plus Duo, Novatek NT96670) by their `VIOFO-…` / `VIOFO_…` Wi-Fi name. The camera profile (`CameraProfile.java`) is picked from the SSID and changes:
+### VIOFO A129 Family (Experimental)
+The app also supports **VIOFO A129** cameras (tested target: A129 Plus Duo, firmware `A129Plus_V2.0.20241016`, Novatek NT96670). The camera profile (`CameraProfile.java`) comes from the camera's Wi-Fi name (`VIOFO-…` / `VIOFO_…`) or, in LAN mode, from its `cmd=3012` firmware string (`A129…`):
 
 | Behavior | FITCAMX | VIOFO A129 |
 | :--- | :--- | :--- |
+| SD card folder for bare filenames | `CARDV/MOVIE` | `DCIM/Movie` (plus `Parking`, `RO`) |
+| Live view | Stops loop recording first | Keeps recording; stops only if `cmd=2015` returns `-13` |
+| Emergency lock button | `cmd=2001&par=2`, `cmd=2011&par=3` | Disabled (`cmd=2011` is G-sensor sensitivity on VIOFO) |
+| Resolution button | 4K / 1080p toggle | Picker listing the camera's own `cmd=3030` options; sets `cmd=2002` |
+
+Parking clips (`DCIM/Movie/Parking`, `…PF.MP4` / `…PR.MP4`) get a **PARKING** badge in the gallery.
+
+#### LAN mode (camera on the car's hotspot)
+If the dashcam is a Wi-Fi *client* of a hotspot the head unit already uses (for example a USB-tethered mobile hotspot), the app connects to it over that network and **never touches the head unit's Wi-Fi**, so the wireless projection hotspot stays up:
+
+1. On launch it tries the last camera IP it found, then probes the `/24` of every up IPv4 interface except loopback, the head unit's Wi-Fi radio (`wlan*`, `p2p*`, `ap*`), VPN (`tailscale*`, `tun*`) and cellular (`rmnet*`): TCP `:80`, then `GET /?custom=1&cmd=3016`, 48 hosts in parallel, about 10 s at most (`LanDiscovery.java`).
+2. The first host that answers like a Novatek camera is asked for `cmd=3012`; the firmware string selects the profile.
+3. If nothing answers, the app shows **Retry LAN search** and **Connect via camera Wi-Fi**. Only the second option runs the original Wi-Fi handover (hotspot off, join the camera's SSID, restore on exit). **Rescan** repeats the LAN search in LAN mode.
+
+Exit does not restore or change Wi-Fi in LAN mode. **Exit & Reboot** needs HMG-API's root daemon and is hidden without it.
+
+The app never sends Wi-Fi, firmware, reset, format or delete commands (`3003`, `3004`, `3010`, `3011`, `3013`, `3018`, `3032`, `3033`, `4003`, `4004`; plus `2011` on VIOFO): `CameraClient` refuses them (`NovatekCgi.java`). After browsing the SD card (playback mode stops recording), returning to live view, leaving the app or exiting switches the camera back to movie mode and resumes recording.
+
+To move the camera onto the hotspot LAN, see [`tools/hu-viofo-station`](tools/hu-viofo-station/README.md). To capture CGI responses from a laptop on the camera's Wi-Fi, run `python3 tools/viofo_probe.py` (add `--file-list` for the SD card listing, which briefly pauses recording).
+
+#### Linux build and standalone NEMESIS package
+`tools/build_local.sh` builds on Linux with the Android SDK in `~/android-sdk` (build-tools `34.0.0`, `platforms;android-19`, plus `android-34`, which d8 uses only to resolve `libvlc.jar` types):
+
+```bash
+~/android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=$HOME/android-sdk "platforms;android-19"
+tools/build_local.sh                  # output in /tmp/fitcamx-viofo-build (OUT_DIR=... to change)
+tools/jvm-checks/run.sh               # the plain-JVM checks alone
+```
+
+It runs the JVM checks, compiles with `javac --release 8`, recompiles against API 19's `android.jar` as the boot class path so no newer API links, dexes with `d8 --min-api 19` (any warning fails the build), signs v1-only with a local keystore created on first use in `~/.config/fitcamx-viofo/`, and writes `local.fitcamx-viofo.zip`: a NEMESIS `type=application` package with one `kind=apk` app and no HMG-API dependency. Install it with `nemesis install local.fitcamx-viofo.zip` (`--update` when already installed) and open it from NEMESIS Manager. It uses Android package `fitcamx.app` with a different signing key from the HMG-API release, so uninstall that one first.
+
+--- | :--- | :--- |
 | SD card folder for bare filenames | `CARDV/MOVIE` | `DCIM/Movie` (plus `Parking`, `RO`) |
 | Live view | Stops loop recording first | Keeps recording; stops only if `cmd=2015` returns `-13` |
 | Emergency lock button | `cmd=2001&par=2`, `cmd=2011&par=3` | Disabled (`cmd=2011` is G-sensor sensitivity on VIOFO) |
