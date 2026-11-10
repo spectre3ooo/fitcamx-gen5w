@@ -445,6 +445,17 @@ public class VlcPlayerManager {
     }
 
     public void playGalleryClip(SurfaceView surfaceView, String playUri, boolean isFront, GalleryListener listener) {
+        playGalleryClip(surfaceView, playUri, isFront, null, listener);
+    }
+
+    /**
+     * @param frontInfo codec of a front clip from {@link Mp4Probe}, or null if unknown. The
+     *                  keyframe slideshow (libVlcFront, skip-frame, 0.33x) is only for HEVC and
+     *                  other heavy content; H.264 up to 1440p plays every frame at 1.0x with the
+     *                  loop filter skipped (measured 34 fps at 2560x1440p30 on the head unit).
+     */
+    public void playGalleryClip(SurfaceView surfaceView, String playUri, boolean isFront, Mp4Probe.Result frontInfo,
+                                GalleryListener listener) {
         if (!isInitialized()) {
             if (listener != null) listener.onError("LibVLC not initialized");
             return;
@@ -456,10 +467,14 @@ public class VlcPlayerManager {
         try {
             stopGalleryClip();
 
+            final boolean frontFullRate = isFront && Mp4Probe.isFullRateH264(frontInfo);
+            final boolean slideshow = isFront && !frontFullRate;
+            final boolean remote = playUri.startsWith("http://") || playUri.startsWith("https://");
+
             // Select specialized player engine
             final MediaPlayer targetPlayer;
             final LibVLC targetLibVlc;
-            if (isFront && frontGalleryPlayer != null && libVlcFront != null) {
+            if (slideshow && frontGalleryPlayer != null && libVlcFront != null) {
                 targetPlayer = frontGalleryPlayer;
                 targetLibVlc = libVlcFront;
                 DebugLogger.log("VLC_GAL", "Using dedicated Front 4K Keyframe Engine for: " + playUri);
@@ -489,7 +504,20 @@ public class VlcPlayerManager {
             media.addOption(":clock-jitter=0");
             media.addOption(":clock-synchro=0");
 
-            if (isFront) {
+            if (frontFullRate) {
+                // Front H.264 (1440p): every frame at 1.0x; skipping the in-loop deblocking
+                // filter takes libavcodec from 21 to 34 fps at 2560x1440p30 on the TCC803x.
+                // The camera serves ~1.3 MB/s over the hotspot vs ~3.1 MB/s needed: buffer more.
+                if (remote) {
+                    media.addOption(":network-caching=8000");
+                } else {
+                    media.addOption(":file-caching=1500");
+                }
+                media.addOption(":avcodec-skiploopfilter=4");
+                media.addOption(":avcodec-threads=4");
+                media.addOption(":avcodec-fast=1");
+                DebugLogger.log("VLC_GAL", "Front H.264 full-rate profile: " + frontInfo + (remote ? ", network-caching=8000" : ", local file"));
+            } else if (isFront) {
                 // High-Resolution Front Camera Profile (4K / 1440p HEVC):
                 if (playUri.startsWith("http://") || playUri.startsWith("https://")) {
                     media.addOption(":network-caching=3000"); // 3s network cache for camera Wi-Fi streaming
@@ -523,7 +551,7 @@ public class VlcPlayerManager {
 
             DebugLogger.log("VLC_GAL", "Starting gallery preview (" + (isFront ? "FRONT" : "REAR") + "): " + playUri);
             targetPlayer.play();
-            if (isFront) {
+            if (slideshow) {
                 targetPlayer.setRate(0.33f);
                 DebugLogger.log("VLC_GAL", "Requested front player rate: 0.33x for keyframe slideshow review");
             } else {
