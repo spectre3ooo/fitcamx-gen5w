@@ -113,11 +113,16 @@ If the dashcam is a Wi-Fi *client* of a hotspot the head unit already uses (for 
 
 1. On launch it tries the last camera IP it found, then probes the `/24` of every up IPv4 interface except loopback, the head unit's Wi-Fi radio (`wlan*`, `p2p*`, `ap*`), VPN (`tailscale*`, `tun*`) and cellular (`rmnet*`): TCP `:80`, then `GET /?custom=1&cmd=3016`, 48 hosts in parallel, about 10 s at most (`LanDiscovery.java`).
 2. The first host that answers like a Novatek camera is asked for `cmd=3012`; the firmware string selects the profile.
-3. If nothing answers, the app shows **Retry LAN search** and **Connect via camera Wi-Fi**. Only the second option runs the original Wi-Fi handover (hotspot off, join the camera's SSID, restore on exit). **Rescan** repeats the LAN search in LAN mode.
+3. If nothing answers (or no network is up yet: the USB tether appears about a minute after boot), it retries quietly every 5 s for 90 s after launch, showing what it is waiting for. After that, the app shows **Retry LAN search** and **Connect via camera Wi-Fi**. Only the second option runs the original Wi-Fi handover (hotspot off, join the camera's SSID, restore on exit). **Rescan** repeats the LAN search in LAN mode.
 
 Exit does not restore or change Wi-Fi in LAN mode. **Exit & Reboot** needs HMG-API's root daemon and is hidden without it.
 
-The app never sends Wi-Fi, firmware, reset, format or delete commands (`3003`, `3004`, `3010`, `3011`, `3013`, `3018`, `3032`, `3033`, `4003`, `4004`; plus `2011` on VIOFO): `CameraClient` refuses them (`NovatekCgi.java`). After browsing the SD card (playback mode stops recording), returning to live view, leaving the app or exiting switches the camera back to movie mode and resumes recording.
+The app never sends Wi-Fi, firmware, reset, format or delete commands (`3003`, `3004`, `3010`, `3011`, `3013`, `3018`, `3032`, `3033`, `4003`, `4004`, `9222` codec switch; plus `2011` on VIOFO): `CameraClient` refuses them (`NovatekCgi.java`). After browsing the SD card (playback mode stops recording), returning to live view, leaving the app or exiting switches the camera back to movie mode and resumes recording.
+
+On connect, if `cmd=3014` shows the VIOFO not recording (`2001` not `1`), the app switches it to movie mode and starts recording, unless the SD card gallery is open.
+
+#### Hardware H.264 gallery playback
+H.264 clips up to 1920x1088 (the VIOFO rear camera, or a 1080p front setting) play on the head unit's hardware decoder (`OMX.TCC.avcdec`) through `MediaExtractor` / `MediaCodec`, straight to the gallery surface (`HwAvcPlayer.java`). The camera writes H.264 level 5.1, which the Telechips VPU refuses, so every SPS (`csd-0` and in-band) is rewritten to level 4.0 (`AvcSps.java`). Anything else (1440p front, H.265, a codec configure/start failure, no first frame within 10 s) falls back to LibVLC automatically. Long-press **Play** toggles the hardware path.
 
 To move the camera onto the hotspot LAN, see [`tools/hu-viofo-station`](tools/hu-viofo-station/README.md). To capture CGI responses from a laptop on the camera's Wi-Fi, run `python3 tools/viofo_probe.py` (add `--file-list` for the SD card listing, which briefly pauses recording).
 
