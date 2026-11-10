@@ -1,0 +1,5 @@
+#!/system/bin/sh
+# Head-unit wrapper: run the dex tool as root via app_process.
+D=${0%/*}
+export CLASSPATH=$D/viofo-station.jar
+exec /system/bin/app_process /system/bin viofostation.Main "$@"
