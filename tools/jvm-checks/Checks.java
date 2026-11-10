@@ -1,3 +1,4 @@
+import fitcamx.app.AvcSps;
 import fitcamx.app.CameraProfile;
 import fitcamx.app.LanDiscovery;
 import fitcamx.app.NovatekCgi;
@@ -8,6 +9,7 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -34,6 +36,7 @@ public class Checks {
         safety();
         subnets();
         fakeCamera();
+        sps();
         System.out.println("OK: " + passed + " JVM checks passed");
     }
 
@@ -97,7 +100,7 @@ public class Checks {
     }
 
     static void safety() {
-        String[] never = { "3003", "3004", "3010", "3011", "3013", "3018", "3032", "3033", "4003", "4004" };
+        String[] never = { "3003", "3004", "3010", "3011", "3013", "3018", "3032", "3033", "4003", "4004", "9222" };
         for (CameraProfile p : CameraProfile.values()) {
             for (String c : never) check(NovatekCgi.isForbidden(c, p), c + " forbidden for " + p);
             for (String c : new String[] { "2001", "2002", "2007", "2015", "2017", "2019", "3001", "3005", "3006", "3012", "3014", "3015", "3016", "3028", "3030" }) {
@@ -145,6 +148,82 @@ public class Checks {
             check(LanDiscovery.isCandidateInterface(la.iface), "listed " + la);
         }
         for (LanDiscovery.LocalAddress la : skipped) check(!LanDiscovery.isCandidateInterface(la.iface), "skipped " + la);
+    }
+
+    static byte[] bytes(int... v) {
+        byte[] b = new byte[v.length];
+        for (int i = 0; i < v.length; i++) b[i] = (byte) v[i];
+        return b;
+    }
+
+    static byte[] concat(byte[]... parts) {
+        int n = 0;
+        for (byte[] p : parts) n += p.length;
+        byte[] out = new byte[n];
+        int o = 0;
+        for (byte[] p : parts) { System.arraycopy(p, 0, out, o, p.length); o += p.length; }
+        return out;
+    }
+
+    static void sps() {
+        // csd-0 as KitKat's MediaExtractor gives it: 4-byte start code, SPS High@5.1 (0x64 0x00 0x33)
+        byte[] sps4 = bytes(0, 0, 0, 1, 0x67, 0x64, 0x00, 0x33, 0xac, 0x34, 0xc8, 0x07, 0x80, 0x22, 0x7e, 0x5c);
+        byte[] a = sps4.clone();
+        eq(51, AvcSps.firstLevel(ByteBuffer.wrap(a), 0, a.length), "level read");
+        eq(1, AvcSps.capLevel(a, 0, a.length, AvcSps.VPU_MAX_LEVEL), "4-byte start code patched");
+        eq(40, a[7] & 0xff, "level byte now 40");
+        eq(0x64, a[5] & 0xff, "profile untouched");
+        eq(0x00, a[6] & 0xff, "constraints untouched");
+        for (int i = 0; i < a.length; i++) if (i != 7) eq(sps4[i], a[i], "byte " + i + " untouched");
+        eq(0, AvcSps.capLevel(a, 0, a.length, AvcSps.VPU_MAX_LEVEL), "idempotent");
+
+        // 3-byte start code
+        byte[] b = bytes(0, 0, 1, 0x67, 0x64, 0x00, 0x33, 0xac);
+        eq(1, AvcSps.capLevel(b, 0, b.length, 40), "3-byte start code patched");
+        eq(40, b[6] & 0xff, "3-byte level");
+
+        // in-band access unit: AUD, SPS, PPS, IDR slice; ref nal_ref_idc bits set (0x27 = type 7)
+        byte[] aud = bytes(0, 0, 0, 1, 0x09, 0xf0);
+        byte[] sps = bytes(0, 0, 0, 1, 0x27, 0x64, 0x00, 0x33, 0xac);
+        byte[] pps = bytes(0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80);
+        byte[] idr = bytes(0, 0, 1, 0x65, 0x88, 0x84, 0x00, 0x33, 0x01, 0x02);   // 0x33 in slice data must stay
+        byte[] au = concat(aud, sps, pps, idr);
+        eq(1, AvcSps.capLevel(au, 0, au.length, 40), "one SPS among several NALs");
+        eq(40, au[aud.length + 7] & 0xff, "in-band SPS level");
+        eq(0x33, au[aud.length + sps.length + pps.length + 7] & 0xff, "slice byte untouched");
+
+        // two SPS in one buffer, offset/length window, lower level left alone
+        byte[] two = concat(sps4, sps4.clone());
+        eq(2, AvcSps.capLevel(two, 0, two.length, 40), "two SPS");
+        byte[] win = concat(sps4, sps4.clone());
+        eq(1, AvcSps.capLevel(win, sps4.length, sps4.length, 40), "offset window patches only the second");
+        eq(51, win[7] & 0xff, "first outside window untouched");
+        byte[] low = bytes(0, 0, 0, 1, 0x67, 0x4d, 0x40, 0x1f, 0x9a);
+        eq(0, AvcSps.capLevel(low, 0, low.length, 40), "level 3.1 left alone");
+        eq(0x1f, low[7] & 0xff, "level 3.1 kept");
+
+        // truncated SPS (level byte missing), PPS-only, empty and null
+        byte[] trunc = bytes(0, 0, 0, 1, 0x67, 0x64, 0x00);
+        eq(0, AvcSps.capLevel(trunc, 0, trunc.length, 40), "truncated SPS");
+        eq(0, AvcSps.capLevel(pps.clone(), 0, pps.length, 40), "no SPS");
+        eq(0, AvcSps.capLevel(new byte[0], 0, 0, 40), "empty");
+        eq(0, AvcSps.capLevel((byte[]) null, 0, 10, 40), "null");
+
+        // direct buffer (MediaCodec input buffers are direct), position untouched
+        ByteBuffer d = ByteBuffer.allocateDirect(64);
+        d.put(concat(aud, sps, pps, idr));   // sps[] itself is still level 51
+        int pos = d.position();
+        eq(1, AvcSps.capLevel(d, 0, au.length, 40), "direct buffer");
+        eq(pos, d.position(), "position untouched");
+        eq(40, d.get(aud.length + 7) & 0xff, "direct buffer level");
+
+        check(AvcSps.fitsVpu("video/avc", 1920, 1080), "1080p avc fits");
+        check(AvcSps.fitsVpu("video/avc", 1920, 1088), "1088 fits");
+        check(AvcSps.fitsVpu("video/avc", 1280, 720), "720p fits");
+        check(!AvcSps.fitsVpu("video/avc", 2560, 1440), "1440p does not");
+        check(!AvcSps.fitsVpu("video/hevc", 1920, 1080), "hevc does not");
+        check(!AvcSps.fitsVpu("video/notsupported", 1920, 1080), "notsupported does not");
+        check(!AvcSps.fitsVpu("video/avc", 0, 0), "unknown size does not");
     }
 
     /** A fake camera on 127.0.0.1 that records every request path. */

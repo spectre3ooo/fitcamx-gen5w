@@ -126,6 +126,23 @@ public class MainActivity extends Activity {
     private List<NovatekCgi.MovieSize> movieSizes = null;
     private int currentResIndex = -1;
 
+    // LAN discovery auto-retry: the USB tether comes up about 60 s after boot, so keep
+    // retrying quietly for a while after launch before asking the user.
+    private static final long LAN_AUTO_RETRY_WINDOW_MS = 90000;
+    private static final long LAN_RETRY_INTERVAL_MS = 5000;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private long lanAutoRetryUntil = 0;
+    private Runnable lanRetryRunnable;
+    private String lanWaitingMessage;
+
+    // VIOFO: on connect, make sure loop recording runs (checked once from the first cmd=3014)
+    private boolean ensureRecordingOnSync = false;
+
+    // Hardware H.264 gallery playback (OMX.TCC.avcdec); long-press Play toggles it
+    private static final String PREF_HW_DECODE = "hw_avc_decode";
+    private boolean hwDecodeEnabled = true;
+    private HwAvcPlayer hwPlayer;
+
     private final List<ScanResult> cachedScanResults = new ArrayList<ScanResult>();
     private final LinkedList<String> diagHistory = new LinkedList<String>();
 
@@ -187,6 +204,8 @@ public class MainActivity extends Activity {
 
             // Look for the camera on the networks the head unit is already on (LAN mode) first;
             // the camera Wi-Fi handover (which drops the projection hotspot) is only offered.
+            hwDecodeEnabled = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(PREF_HW_DECODE, true);
+            lanAutoRetryUntil = System.currentTimeMillis() + LAN_AUTO_RETRY_WINDOW_MS;
             startLanSearch();
             checkUsbStatus();
         } catch (Throwable t) {
@@ -230,6 +249,7 @@ public class MainActivity extends Activity {
 
         // Auto-sync car clock on connection
         cameraClient.syncCarTime(null);
+        ensureRecordingOnSync = (profile == CameraProfile.VIOFO_A129);
         syncCameraSettings();
         if (profile.supportsResolutionPicker) {
             refreshResolutionOptions();
@@ -261,6 +281,7 @@ public class MainActivity extends Activity {
             DebugLogger.log("LAN", "Camera Wi-Fi handover active: LAN search skipped");
             return;
         }
+        cancelLanRetry();
         if (lanDiscovery != null) lanDiscovery.cancel();
         if (connectionChoiceDialog != null) {
             connectionChoiceDialog.dismiss();
@@ -269,14 +290,17 @@ public class MainActivity extends Activity {
         final String lastIp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(PREF_LAST_LAN_IP, null);
         final LanDiscovery d = new LanDiscovery();
         lanDiscovery = d;
-        setConnectionStatus("Searching for the camera on the car's network...");
+        setConnectionStatus(lanWaitingMessage != null ? lanWaitingMessage : "Searching for the camera on the car's network...");
         d.start(lastIp, new LanDiscovery.Listener() {
             @Override
             public void onProgress(final String message) {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
-                        if (d == lanDiscovery && !isConnected) setConnectionStatus(message);
+                        if (d == lanDiscovery && !isConnected) {
+                            // quiet auto-retries keep showing what they are waiting for
+                            setConnectionStatus(lanWaitingMessage != null ? lanWaitingMessage : message);
+                        }
                     }
                 });
             }
@@ -290,6 +314,7 @@ public class MainActivity extends Activity {
                         lanDiscovery = null;
                         DebugLogger.log("LAN", "LAN search: " + summary);
                         if (found != null) {
+                            lanWaitingMessage = null;
                             connectionMode = CONN_LAN;
                             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
                                     .putString(PREF_LAST_LAN_IP, found.ip).commit();
@@ -297,7 +322,14 @@ public class MainActivity extends Activity {
                                     + " | Firmware: " + (found.firmware != null ? found.firmware : "unknown (cmd=3012 no answer)")
                                     + " | Found in " + found.elapsedMs + " ms";
                             handleCameraConnected(found.ip, "LAN", CameraClient.SocType.NOVATEK, found.port, details, found.profile);
+                        } else if (!isConnected && System.currentTimeMillis() + LAN_RETRY_INTERVAL_MS <= lanAutoRetryUntil) {
+                            lanWaitingMessage = d.getLastCandidateCount() == 0
+                                    ? "Waiting for the car's network (USB hotspot not up yet)..."
+                                    : "Waiting for the camera on the car's network...";
+                            setConnectionStatus(lanWaitingMessage);
+                            scheduleLanRetry();
                         } else if (!isConnected) {
+                            lanWaitingMessage = null;
                             setConnectionStatus("Camera not found on the car's network");
                             showConnectionChoiceDialog(true);
                         } else {
@@ -306,6 +338,55 @@ public class MainActivity extends Activity {
                         }
                     }
                 });
+            }
+        });
+    }
+
+    private void scheduleLanRetry() {
+        cancelLanRetry();
+        lanRetryRunnable = new Runnable() {
+            @Override
+            public void run() {
+                lanRetryRunnable = null;
+                if (!isConnected && connectionMode != CONN_WIFI && !isFinishing()) {
+                    startLanSearch();
+                }
+            }
+        };
+        uiHandler.postDelayed(lanRetryRunnable, LAN_RETRY_INTERVAL_MS);
+    }
+
+    private void cancelLanRetry() {
+        if (lanRetryRunnable != null) {
+            uiHandler.removeCallbacks(lanRetryRunnable);
+            lanRetryRunnable = null;
+        }
+    }
+
+    /**
+     * VIOFO: the camera was seen stuck outside movie mode after a reboot. If the first
+     * cmd=3014 after connecting shows 2001 != 1, switch to movie mode and start recording
+     * (cmd=3001&par=1, cmd=2001&par=1), unless the user is browsing the SD card.
+     */
+    private void ensureRecording(int recStatus) {
+        boolean inGallery = layoutGalleryMode != null && layoutGalleryMode.getVisibility() == View.VISIBLE;
+        if (inGallery || cameraClient.isInPlaybackMode()) {
+            DebugLogger.log("MAIN", "Camera reports 2001=" + recStatus + " but the gallery is open: not starting recording");
+            return;
+        }
+        addDiagLog("Camera was not recording (2001=" + recStatus + "): sending 3001 par=1, 2001 par=1");
+        cameraClient.setRecording(true, new CameraClient.Callback<Boolean>() {
+            @Override
+            public void onSuccess(Boolean result) {
+                isRecording = true;
+                if (tvRecBadge != null) tvRecBadge.setVisibility(View.VISIBLE);
+                if (btnToggleRecord != null) btnToggleRecord.setText("Stop Recording");
+                addDiagLog("Recording started on connect");
+            }
+
+            @Override
+            public void onError(Exception error) {
+                addDiagLog("Starting recording on connect failed: " + error.getMessage());
             }
         });
     }
@@ -339,6 +420,8 @@ public class MainActivity extends Activity {
 
     /** The original connection path: hotspot off, join the camera's SSID (profile from the SSID). */
     private void startWifiHandover() {
+        cancelLanRetry();
+        lanWaitingMessage = null;
         if (lanDiscovery != null) {
             lanDiscovery.cancel();
             lanDiscovery = null;
@@ -419,6 +502,13 @@ public class MainActivity extends Activity {
                                 if (tvRecBadge != null) tvRecBadge.setVisibility(isRecording ? View.VISIBLE : View.GONE);
                                 if (btnToggleRecord != null) btnToggleRecord.setText(isRecording ? "Stop Recording" : "Start Recording");
                                 DebugLogger.log("MAIN", "Synced camera rec status from firmware: " + (isRecording ? "RECORDING" : "STOPPED"));
+                                if (ensureRecordingOnSync) {
+                                    ensureRecordingOnSync = false;
+                                    if (recStatus != 1) ensureRecording(recStatus);
+                                }
+                            } else if (ensureRecordingOnSync) {
+                                ensureRecordingOnSync = false;
+                                DebugLogger.log("MAIN", "cmd=3014 has no 2001 value: recording state unknown, left alone");
                             }
                         } catch (Exception e) {
                             DebugLogger.log("MAIN", "Error parsing camera status XML: " + e.getMessage());
@@ -504,6 +594,7 @@ public class MainActivity extends Activity {
                 public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
                 @Override
                 public void surfaceDestroyed(SurfaceHolder holder) {
+                    releaseHwPlayer();
                     gallerySurface = null;
                     DebugLogger.log("MAIN", "Gallery Surface destroyed");
                 }
@@ -804,7 +895,15 @@ public class MainActivity extends Activity {
         btnPlayClip.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (selectedClip != null) {
+                if (selectedClip != null && hwPlayer != null) {
+                    if (hwPlayer.isEnded() || hwPlayer.isPaused()) {
+                        hwPlayer.resume();
+                        btnPlayClip.setText("Pause");
+                    } else {
+                        hwPlayer.pause();
+                        btnPlayClip.setText("Resume");
+                    }
+                } else if (selectedClip != null) {
                     if (vlcPlayerManager != null && vlcPlayerManager.isGalleryPlaying()) {
                         vlcPlayerManager.pauseGalleryClip();
                         btnPlayClip.setText("Resume");
@@ -817,6 +916,19 @@ public class MainActivity extends Activity {
                 } else {
                     Toast.makeText(MainActivity.this, "Select a clip first", Toast.LENGTH_SHORT).show();
                 }
+            }
+        });
+
+        // Long-press Play: toggle hardware H.264 playback (kept across launches)
+        btnPlayClip.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                hwDecodeEnabled = !hwDecodeEnabled;
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putBoolean(PREF_HW_DECODE, hwDecodeEnabled).commit();
+                addDiagLog("Hardware H.264 playback " + (hwDecodeEnabled ? "enabled" : "disabled"));
+                Toast.makeText(MainActivity.this, "Hardware H.264 playback: " + (hwDecodeEnabled ? "on" : "off (LibVLC only)"), Toast.LENGTH_SHORT).show();
+                if (selectedClip != null) playGalleryPreview(selectedClip);
+                return true;
             }
         });
 
@@ -1078,6 +1190,7 @@ public class MainActivity extends Activity {
                 surfaceLive.setVisibility(View.VISIBLE);
             }
 
+            releaseHwPlayer();
             if (vlcPlayerManager != null) vlcPlayerManager.stopGalleryClip();
             // If liveSurface is already allocated, start stream; otherwise surfaceCreated() will start it once ready.
             // Either way the live-view sequence leaves playback mode and resumes recording.
@@ -1102,6 +1215,7 @@ public class MainActivity extends Activity {
             }
 
             if (vlcPlayerManager != null) vlcPlayerManager.stopLiveStream();
+            releaseHwPlayer();
             loadGalleryClips();
             checkUsbStatus();
         }
@@ -1122,6 +1236,7 @@ public class MainActivity extends Activity {
         currentViewMode = modeToStart;
         isStartingLive = true;
         pbLiveLoading.setVisibility(View.VISIBLE);
+        releaseHwPlayer();
         if (vlcPlayerManager != null) vlcPlayerManager.stopLiveStream();
 
         updateViewModeUI();
@@ -1312,6 +1427,7 @@ public class MainActivity extends Activity {
         if (surfaceGallery != null) {
             surfaceGallery.setVisibility(View.VISIBLE);
         }
+        releaseHwPlayer();
         if (vlcPlayerManager != null) vlcPlayerManager.stopGalleryClip();
 
         // Check if clip is already downloaded on USB drive
@@ -1328,6 +1444,121 @@ public class MainActivity extends Activity {
             addDiagLog("Previewing clip via camera Wi-Fi (" + (clip.isFront ? "FRONT" : "REAR") + "): " + playUri);
         }
 
+        // H.264 up to 1080p goes to the hardware decoder; it falls back to LibVLC on its own
+        // (not H.264, too large, codec configure/start failure, no first frame).
+        if (hwDecodeEnabled && gallerySurface != null && gallerySurface.isValid()) {
+            playGalleryWithHw(clip, playUri);
+        } else {
+            playGalleryWithVlc(clip, playUri);
+        }
+    }
+
+    private void releaseHwPlayer() {
+        if (hwPlayer != null) {
+            HwAvcPlayer p = hwPlayer;
+            hwPlayer = null;
+            p.release(700);
+        }
+    }
+
+    private void updateClipTime(long currentTimeMs, long totalLengthMs) {
+        if (selectedClip == null) return;
+        long curSec = currentTimeMs / 1000;
+        if (totalLengthMs > 0) {
+            long totSec = totalLengthMs / 1000;
+            tvClipDetails.setText(String.format("Size: %s | %02d:%02d / %02d:%02d",
+                    selectedClip.getFormattedSize(), curSec / 60, curSec % 60, totSec / 60, totSec % 60));
+        } else {
+            tvClipDetails.setText(String.format("Size: %s | %02d:%02d",
+                    selectedClip.getFormattedSize(), curSec / 60, curSec % 60));
+        }
+    }
+
+    /** Hardware H.264 path (MediaCodec OMX.TCC.avcdec on the gallery Surface). */
+    private void playGalleryWithHw(final ClipItem clip, final String playUri) {
+        final HwAvcPlayer[] self = new HwAvcPlayer[1];
+        self[0] = new HwAvcPlayer(playUri, gallerySurface, new HwAvcPlayer.Listener() {
+            @Override
+            public void onFallback(final String reason) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (hwPlayer != self[0]) return;
+                        hwPlayer = null;
+                        addDiagLog("Hardware decode not used (" + reason + "): LibVLC");
+                        playGalleryWithVlc(clip, playUri);
+                    }
+                });
+            }
+
+            @Override
+            public void onPrepared(final int width, final int height, long durationMs) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (hwPlayer != self[0] || height <= 0) return;
+                        vlcPlayerManager.layoutGallerySurface(surfaceGallery, (double) width / (double) height);
+                    }
+                });
+            }
+
+            @Override
+            public void onPlaying() {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (hwPlayer != self[0]) return;
+                        pbGalleryLoading.setVisibility(View.GONE);
+                        btnPlayClip.setText("Pause");
+                        addDiagLog("Hardware H.264 playing " + (clip.isFront ? "front" : "rear") + " clip");
+                    }
+                });
+            }
+
+            @Override
+            public void onTimeChanged(final long positionMs, final long durationMs) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (hwPlayer == self[0]) updateClipTime(positionMs, durationMs);
+                    }
+                });
+            }
+
+            @Override
+            public void onEndReached() {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (hwPlayer != self[0]) return;
+                        btnPlayClip.setText("Replay");
+                        addDiagLog("Clip preview finished");
+                    }
+                });
+            }
+
+            @Override
+            public void onError(final String message) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (hwPlayer != self[0]) return;
+                        hwPlayer = null;
+                        pbGalleryLoading.setVisibility(View.GONE);
+                        btnPlayClip.setText("Play Preview");
+                        addDiagLog("Hardware playback error: " + message);
+                        Toast.makeText(MainActivity.this, "Playback error: " + message, Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        });
+        hwPlayer = self[0];
+        addDiagLog("Trying hardware H.264 decode: " + playUri);
+        self[0].start();
+    }
+
+    /** LibVLC software path (front 1440p, HEVC, anything the hardware path rejects). */
+    private void playGalleryWithVlc(final ClipItem clip, String playUri) {
         if (vlcPlayerManager != null && vlcPlayerManager.isInitialized()) {
             final boolean isFront = (clip != null) ? clip.isFront : true;
             vlcPlayerManager.playGalleryClip(surfaceGallery, playUri, isFront, new VlcPlayerManager.GalleryListener() {
@@ -1723,6 +1954,8 @@ public class MainActivity extends Activity {
 
     private void exitAndRestoreProjection() {
         if (lanDiscovery != null) lanDiscovery.cancel();
+        cancelLanRetry();
+        releaseHwPlayer();
         if (vlcPlayerManager != null) vlcPlayerManager.release();
         if (usbDownloader != null) usbDownloader.cancelDownload();
         if (cameraClient != null) cameraClient.setRecording(true, null);
@@ -1763,6 +1996,8 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         super.onDestroy();
         if (lanDiscovery != null) lanDiscovery.cancel();
+        cancelLanRetry();
+        releaseHwPlayer();
         if (connectionChoiceDialog != null) connectionChoiceDialog.dismiss();
         if (vlcPlayerManager != null) vlcPlayerManager.release();
         if (usbDownloader != null) usbDownloader.cancelDownload();

@@ -290,6 +290,16 @@ public class VlcPlayerManager {
         });
     }
 
+    /**
+     * Best-fit layout for a gallery SurfaceView that another producer renders to (the
+     * MediaCodec hardware player): same LayoutParams/Gravity.CENTER scaling, no LibVLC vout,
+     * never setFixedSize(). Also remembered for recomputeLayout().
+     */
+    public void layoutGallerySurface(SurfaceView surfaceView, double aspect) {
+        if (aspect > 0.1) galleryAspect = aspect;
+        applyVideoLayout(null, surfaceView, galleryAspect);
+    }
+
     public void recomputeLayout(final SurfaceView surfaceView, final boolean isLive) {
         if (surfaceView == null) return;
         double aspect = isLive ? liveAspect : galleryAspect;

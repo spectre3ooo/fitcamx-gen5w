@@ -94,6 +94,7 @@ public final class LanDiscovery {
     private final int port;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     private volatile ExecutorService pool;
+    private volatile int lastCandidateCount = -1;
 
     public LanDiscovery() {
         this(HTTP_PORT);
@@ -108,6 +109,11 @@ public final class LanDiscovery {
         cancelled.set(true);
         ExecutorService p = pool;
         if (p != null) p.shutdownNow();
+    }
+
+    /** Scannable local addresses seen by the last discover() (0 = no network up yet, -1 = not run). */
+    public int getLastCandidateCount() {
+        return lastCandidateCount;
     }
 
     public boolean isCancelled() {
@@ -296,6 +302,7 @@ public final class LanDiscovery {
         final long deadline = t0 + TOTAL_BUDGET_MS;
         List<LocalAddress> excluded = new ArrayList<LocalAddress>();
         List<LocalAddress> locals = listLocalAddresses(excluded);
+        lastCandidateCount = locals.size();
         log.append("interfaces ").append(locals).append(" (skipped ").append(excluded).append("); ");
 
         // 1. last known IP, unless it now sits on the head unit's own Wi-Fi subnet
