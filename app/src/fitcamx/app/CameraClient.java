@@ -43,6 +43,8 @@ public class CameraClient {
     private SocType socType = SocType.NOVATEK;
     private int httpPort = 80;
     private volatile CameraProfile profile = CameraProfile.FITCAMX;
+    /** Set once this app switched the camera to playback mode (cmd=3001&par=2, which stops recording). */
+    private volatile boolean inPlaybackMode = false;
     private final Handler mainHandler;
     private final ExecutorService executor;
 
@@ -83,6 +85,11 @@ public class CameraClient {
 
     public CameraProfile getProfile() {
         return profile;
+    }
+
+    /** True while the camera was left in playback mode by {@link #fetchClipList} (not recording). */
+    public boolean isInPlaybackMode() {
+        return inPlaybackMode;
     }
 
     public SocType getSocType() {
@@ -195,8 +202,12 @@ public class CameraClient {
                 String modeName = (viewMode == VIEW_FRONT) ? "FRONT" : (viewMode == VIEW_REAR ? "REAR" : "DUAL (BOTH)");
                 DebugLogger.log("CAM_LIVE", "Preparing live view for " + modeName + " camera (viewMode=" + viewMode + ") on " + cameraIp);
                 final CameraProfile prof = profile;
-                // Only resume recording at the end if this session actually stopped it.
-                boolean stoppedRecording = false;
+                // Only resume recording at the end if this session actually stopped it, or if the
+                // gallery left the camera in playback mode (which stops loop recording).
+                boolean stoppedRecording = inPlaybackMode;
+                if (stoppedRecording) {
+                    DebugLogger.log("CAM_LIVE", "Camera was left in playback mode by the gallery: restoring movie mode and recording");
+                }
                 try {
                     // 1. Stop active recording (cmd=2001&par=0)
                     // Novatek NT96675 cannot start the liveview encoder while recording is in progress.
@@ -223,6 +234,7 @@ public class CameraClient {
                     // 3. Set mode to Video mode (cmd=3001&par=1)
                     try {
                         String r3001 = sendCgiCommand("3001", "1");
+                        inPlaybackMode = false;
                         DebugLogger.log("CAM_LIVE", "cmd=3001&par=1 (Video Mode) response: " + (r3001 != null ? r3001.trim() : "null"));
                     } catch (Exception e) {
                         DebugLogger.log("CAM_LIVE", "cmd=3001&par=1 failed: " + e.getMessage());
@@ -347,6 +359,7 @@ public class CameraClient {
 
                     // 3. Switch Novatek to Playback Mode (cmd=3001&par=2) - MANDATORY for cmd=3015!
                     try {
+                        inPlaybackMode = true; // set first: a failed answer may still have switched modes
                         sendCgiCommand("3001", "2");
                         diagLog.append("Set playback mode ok; ");
                     } catch (Exception e) {
@@ -431,11 +444,42 @@ public class CameraClient {
                 try {
                     // Set Video mode (cmd=3001&par=1) before starting recording
                     if (start) {
-                        try { sendCgiCommand("3001", "1"); } catch (Exception ignored) {}
+                        try {
+                            sendCgiCommand("3001", "1");
+                            inPlaybackMode = false;
+                        } catch (Exception ignored) {}
                     }
                     sendCgiCommand("2001", start ? "1" : "0");
                     postSuccess(callback, true);
                 } catch (Exception e) {
+                    postError(callback, e);
+                }
+            }
+        });
+    }
+
+    /**
+     * Leave playback mode the gallery entered: movie mode (cmd=3001&par=1), then resume
+     * loop recording (cmd=2001&par=1). No-op if the camera is not in playback mode.
+     */
+    public void restoreMovieModeAndRecording(final Callback<Boolean> callback) {
+        if (!inPlaybackMode) {
+            postSuccess(callback, false);
+            return;
+        }
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String r3001 = sendCgiCommand("3001", "1");
+                    inPlaybackMode = false;
+                    DebugLogger.log("CAM_MODE", "Restore movie mode cmd=3001&par=1: " + (r3001 != null ? r3001.trim() : "null"));
+                    Thread.sleep(150);
+                    String r2001 = sendCgiCommand("2001", "1");
+                    DebugLogger.log("CAM_MODE", "Resume recording cmd=2001&par=1: " + (r2001 != null ? r2001.trim() : "null"));
+                    postSuccess(callback, true);
+                } catch (Exception e) {
+                    DebugLogger.log("CAM_MODE", "Restoring movie mode failed: " + e.getMessage());
                     postError(callback, e);
                 }
             }
@@ -614,7 +658,10 @@ public class CameraClient {
                     Thread.sleep(150);
 
                     // Set video mode
-                    try { sendCgiCommand("3001", "1"); } catch (Exception ignored) {}
+                    try {
+                        sendCgiCommand("3001", "1");
+                        inPlaybackMode = false;
+                    } catch (Exception ignored) {}
                     Thread.sleep(150);
 
                     String resp = sendCgiCommand("2002", String.valueOf(resolutionIndex));
@@ -632,6 +679,44 @@ public class CameraClient {
         });
     }
 
+    /** Movie size options (cmd=3030) and the current cmd=2002 index (from cmd=3014, -1 if unknown). */
+    public static final class ResolutionInfo {
+        public final List<NovatekCgi.MovieSize> options;
+        public final int currentIndex;
+
+        public ResolutionInfo(List<NovatekCgi.MovieSize> options, int currentIndex) {
+            this.options = options;
+            this.currentIndex = currentIndex;
+        }
+    }
+
+    /** Read-only: cmd=3030 (movie size list) and cmd=3014 (current settings). */
+    public void queryResolutionOptions(final Callback<ResolutionInfo> callback) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String x3030 = sendCgiCommand("3030", null);
+                    List<NovatekCgi.MovieSize> options = NovatekCgi.parseMovieSizes(x3030);
+                    DebugLogger.log("CAM_SETTINGS", "cmd=3030 movie sizes: " + options);
+                    int current = -1;
+                    try {
+                        current = NovatekCgi.parseSettingValue(sendCgiCommand("3014", null), "2002");
+                    } catch (Exception e) {
+                        DebugLogger.log("CAM_SETTINGS", "cmd=3014 for current resolution failed: " + e.getMessage());
+                    }
+                    if (options.isEmpty()) {
+                        postError(callback, new Exception("camera returned no resolution list (cmd=3030)"));
+                    } else {
+                        postSuccess(callback, new ResolutionInfo(options, current));
+                    }
+                } catch (Exception e) {
+                    postError(callback, e);
+                }
+            }
+        });
+    }
+
     // --- Low-level HTTP CGI methods ---
 
     public String sendCgiCommand(String cmd, String par) throws Exception {
@@ -639,6 +724,10 @@ public class CameraClient {
     }
 
     public String sendCgiCustom(String cmd, String paramKey, String paramVal) throws Exception {
+        if (NovatekCgi.isForbidden(cmd, profile)) {
+            DebugLogger.log("CAM_HTTP", "[BLOCKED] cmd=" + cmd + " is never sent (" + profile.displayName + ")");
+            throw new Exception("cmd=" + cmd + " is blocked by this app");
+        }
         StringBuilder urlBuilder = new StringBuilder("http://");
         urlBuilder.append(cameraIp);
         if (httpPort > 0 && httpPort != 80) {

@@ -91,6 +91,28 @@ public final class HmgapidClient {
     }
 
     /**
+     * True if the HMG-API root daemon's socket accepts a connection. The standalone
+     * NEMESIS package has no HMG-API, and without it this app cannot reboot the head
+     * unit (REBOOT is a signature permission), so the UI hides that option.
+     */
+    public static boolean isAvailable() {
+        LocalSocket socket = null;
+        try {
+            socket = new LocalSocket();
+            socket.connect(new LocalSocketAddress("hmgapid", LocalSocketAddress.Namespace.ABSTRACT));
+            return true;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (socket != null) {
+                try {
+                    socket.close();
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /**
      * Request head unit reboot through hmgapid.
      * Mods are authorized to start their declared root services via service-start.
      */

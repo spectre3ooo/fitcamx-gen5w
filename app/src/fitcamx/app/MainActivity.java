@@ -111,6 +111,21 @@ public class MainActivity extends Activity {
     private ClipAdapter clipAdapter;
     private ClipItem selectedClip = null;
 
+    // Connection path: LAN mode (camera on a network the head unit is already on, no Wi-Fi
+    // changes) is tried first; the camera Wi-Fi handover only runs when the user picks it.
+    private static final int CONN_NONE = 0;
+    private static final int CONN_LAN = 1;
+    private static final int CONN_WIFI = 2;
+    private static final String PREFS_NAME = "fitcamx_connection";
+    private static final String PREF_LAST_LAN_IP = "last_lan_ip";
+    private int connectionMode = CONN_NONE;
+    private LanDiscovery lanDiscovery;
+    private AlertDialog connectionChoiceDialog;
+
+    // VIOFO resolution picker state (cmd=3030 options, cmd=2002 current index)
+    private List<NovatekCgi.MovieSize> movieSizes = null;
+    private int currentResIndex = -1;
+
     private final List<ScanResult> cachedScanResults = new ArrayList<ScanResult>();
     private final LinkedList<String> diagHistory = new LinkedList<String>();
 
@@ -119,7 +134,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         try {
             DebugLogger.init(this);
-            DebugLogger.log("MAIN", "MainActivity created (Gen5W FITCAMX v0.5.3)");
+            DebugLogger.log("MAIN", "MainActivity created (Gen5W FITCAMX, VIOFO/LAN build)");
             setContentView(R.layout.activity_main);
             initViews();
             setupListeners();
@@ -143,32 +158,9 @@ public class MainActivity extends Activity {
 
                 @Override
                 public void onConnected(String cameraIp, String ssid, CameraClient.SocType socType, int httpPort, String diagDetails) {
-                    isConnected = true;
-                    currentSsid = ssid;
-                    currentDiagDetails = diagDetails;
-                    cameraClient.setCameraIp(cameraIp);
-                    cameraClient.setSocType(socType, httpPort);
-                    final CameraProfile profile = CameraProfile.fromSsid(WifiBridge.cleanSsid(ssid));
-                    cameraClient.setProfile(profile);
-                    applyProfileToControls(profile);
-
-                    String msg = "Connected: " + ssid + " [" + cameraIp + "]";
-                    addDiagLog(msg + " - " + socType.displayName + " / profile " + profile.displayName);
-
-                    if (tvWifiStatus != null) {
-                        tvWifiStatus.setText(msg);
-                        tvWifiStatus.setTextColor(getResources().getColor(R.color.accent_green));
-                    }
-                    if (tvDiagInfo != null) {
-                        tvDiagInfo.setText("Camera: " + socType.displayName + " (" + cameraIp + ") | " + diagDetails);
-                    }
-
-                    // Auto-sync car clock on connection
-                    cameraClient.syncCarTime(null);
-                    syncCameraSettings();
-
-                    // Start Live stream with priority candidate ladder
-                    startLiveStream();
+                    // Camera Wi-Fi path: the profile comes from the SSID
+                    CameraProfile profile = CameraProfile.fromSsid(WifiBridge.cleanSsid(ssid));
+                    handleCameraConnected(cameraIp, ssid, socType, httpPort, diagDetails, profile);
                 }
 
                 @Override
@@ -193,8 +185,9 @@ public class MainActivity extends Activity {
                 }
             });
 
-            // Start connecting to a known dashcam SSID (FITCAMX / VIOFO, see CameraProfile)
-            wifiBridge.connectToDashcam();
+            // Look for the camera on the networks the head unit is already on (LAN mode) first;
+            // the camera Wi-Fi handover (which drops the projection hotspot) is only offered.
+            startLanSearch();
             checkUsbStatus();
         } catch (Throwable t) {
             Log.e(TAG, "Fatal error in onCreate", t);
@@ -210,11 +203,162 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * Common connect path for both LAN mode and the camera Wi-Fi handover: camera IP,
+     * SoC/port and profile, then clock sync, settings sync and live view.
+     */
+    private void handleCameraConnected(String cameraIp, String label, CameraClient.SocType socType, int httpPort,
+                                       String diagDetails, CameraProfile profile) {
+        isConnected = true;
+        currentSsid = label;
+        currentDiagDetails = diagDetails;
+        cameraClient.setCameraIp(cameraIp);
+        cameraClient.setSocType(socType, httpPort);
+        cameraClient.setProfile(profile);
+        applyProfileToControls(profile);
+
+        String msg = "Connected: " + label + " [" + cameraIp + "]";
+        addDiagLog(msg + " - " + socType.displayName + " / profile " + profile.displayName);
+
+        if (tvWifiStatus != null) {
+            tvWifiStatus.setText(msg);
+            tvWifiStatus.setTextColor(getResources().getColor(R.color.accent_green));
+        }
+        if (tvDiagInfo != null) {
+            tvDiagInfo.setText("Camera: " + socType.displayName + " (" + cameraIp + ") | " + diagDetails);
+        }
+
+        // Auto-sync car clock on connection
+        cameraClient.syncCarTime(null);
+        syncCameraSettings();
+        if (profile.supportsResolutionPicker) {
+            refreshResolutionOptions();
+        }
+
+        // Start Live stream with priority candidate ladder
+        startLiveStream();
+    }
+
+    private void setConnectionStatus(String msg) {
+        addDiagLog(msg);
+        if (tvWifiStatus != null && !isConnected) {
+            tvWifiStatus.setText(msg);
+            tvWifiStatus.setTextColor(getResources().getColor(R.color.accent_gold));
+        }
+        if (tvDiagInfo != null) {
+            tvDiagInfo.setText(msg);
+        }
+    }
+
+    /**
+     * LAN mode: find the camera on the head unit's existing networks (last known IP, then
+     * the /24 of every up interface except the Wi-Fi radio, loopback, VPN and cellular).
+     * Never touches Wi-Fi. On failure the user chooses between retrying and the camera
+     * Wi-Fi handover.
+     */
+    private void startLanSearch() {
+        if (connectionMode == CONN_WIFI) {
+            DebugLogger.log("LAN", "Camera Wi-Fi handover active: LAN search skipped");
+            return;
+        }
+        if (lanDiscovery != null) lanDiscovery.cancel();
+        if (connectionChoiceDialog != null) {
+            connectionChoiceDialog.dismiss();
+            connectionChoiceDialog = null;
+        }
+        final String lastIp = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(PREF_LAST_LAN_IP, null);
+        final LanDiscovery d = new LanDiscovery();
+        lanDiscovery = d;
+        setConnectionStatus("Searching for the camera on the car's network...");
+        d.start(lastIp, new LanDiscovery.Listener() {
+            @Override
+            public void onProgress(final String message) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (d == lanDiscovery && !isConnected) setConnectionStatus(message);
+                    }
+                });
+            }
+
+            @Override
+            public void onFinished(final LanDiscovery.Found found, final String summary) {
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (d != lanDiscovery || isFinishing()) return;
+                        lanDiscovery = null;
+                        DebugLogger.log("LAN", "LAN search: " + summary);
+                        if (found != null) {
+                            connectionMode = CONN_LAN;
+                            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                                    .putString(PREF_LAST_LAN_IP, found.ip).commit();
+                            String details = "LAN mode (no Wi-Fi changes) via " + found.via
+                                    + " | Firmware: " + (found.firmware != null ? found.firmware : "unknown (cmd=3012 no answer)")
+                                    + " | Found in " + found.elapsedMs + " ms";
+                            handleCameraConnected(found.ip, "LAN", CameraClient.SocType.NOVATEK, found.port, details, found.profile);
+                        } else if (!isConnected) {
+                            setConnectionStatus("Camera not found on the car's network");
+                            showConnectionChoiceDialog(true);
+                        } else {
+                            addDiagLog("LAN re-check: camera did not answer");
+                            Toast.makeText(MainActivity.this, "Camera did not answer on the car's network", Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /** Lets the user retry LAN mode or explicitly start the camera Wi-Fi handover. */
+    private void showConnectionChoiceDialog(boolean notFound) {
+        if (connectionChoiceDialog != null) connectionChoiceDialog.dismiss();
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle(notFound ? "Camera not found on the car's network" : "Camera connection");
+        b.setMessage((notFound
+                ? "The dashcam did not answer on the head unit's wired / USB networks (for example the hotspot LAN). "
+                  + "Check that it is powered and joined to the hotspot, then retry.\n\n"
+                : "")
+                + "\"Connect via camera Wi-Fi\" joins the camera's own Wi-Fi instead. That turns off the head unit's "
+                + "wireless projection hotspot until you exit this app.");
+        b.setPositiveButton("Retry LAN search", new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                startLanSearch();
+            }
+        });
+        b.setNeutralButton("Connect via camera Wi-Fi", new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                startWifiHandover();
+            }
+        });
+        b.setNegativeButton("Cancel", null);
+        connectionChoiceDialog = b.show();
+    }
+
+    /** The original connection path: hotspot off, join the camera's SSID (profile from the SSID). */
+    private void startWifiHandover() {
+        if (lanDiscovery != null) {
+            lanDiscovery.cancel();
+            lanDiscovery = null;
+        }
+        if (isConnected && connectionMode == CONN_LAN) {
+            if (vlcPlayerManager != null) vlcPlayerManager.stopLiveStream();
+            isConnected = false;
+        }
+        connectionMode = CONN_WIFI;
+        addDiagLog("User chose camera Wi-Fi handover");
+        wifiBridge.connectToDashcam();
+    }
+
     /** Enable or disable controls whose camera commands are only verified for some profiles. */
     private void applyProfileToControls(CameraProfile profile) {
         if (btnCameraRes != null) {
-            btnCameraRes.setEnabled(profile.supportsResolutionToggle);
-            if (!profile.supportsResolutionToggle) {
+            btnCameraRes.setEnabled(profile.supportsResolutionToggle || profile.supportsResolutionPicker);
+            if (profile.supportsResolutionPicker) {
+                updateResolutionLabel();
+            } else if (!profile.supportsResolutionToggle) {
                 btnCameraRes.setText("Rec: set on camera");
             }
         }
@@ -234,7 +378,13 @@ public class MainActivity extends Activity {
                         try {
                             // 1. Check Movie Resolution (cmd=2002: 0=4K UHD, 1=1080P FHD)
                             Matcher m2002 = Pattern.compile("(?i)<Cmd>2002</Cmd>\\s*<Status>(\\d+)</Status>").matcher(xml);
-                            if (!cameraClient.getProfile().supportsResolutionToggle) {
+                            if (cameraClient.getProfile().supportsResolutionPicker) {
+                                if (m2002.find()) {
+                                    currentResIndex = Integer.parseInt(m2002.group(1));
+                                    updateResolutionLabel();
+                                    DebugLogger.log("MAIN", "Synced camera resolution index from firmware: " + currentResIndex);
+                                }
+                            } else if (!cameraClient.getProfile().supportsResolutionToggle) {
                                 if (m2002.find()) {
                                     DebugLogger.log("MAIN", cameraClient.getProfile().displayName + " reports cmd=2002 index=" + m2002.group(1) + " (mapping unverified, toggle disabled)");
                                 }
@@ -388,8 +538,13 @@ public class MainActivity extends Activity {
             btnRescan.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
-                    Toast.makeText(MainActivity.this, "Scanning for Wi-Fi / Probing Camera...", Toast.LENGTH_SHORT).show();
-                    wifiBridge.triggerManualRescan();
+                    if (connectionMode == CONN_WIFI) {
+                        Toast.makeText(MainActivity.this, "Scanning for Wi-Fi / Probing Camera...", Toast.LENGTH_SHORT).show();
+                        wifiBridge.triggerManualRescan();
+                    } else {
+                        Toast.makeText(MainActivity.this, "Searching for the camera on the car's network...", Toast.LENGTH_SHORT).show();
+                        startLanSearch();
+                    }
                 }
             });
         }
@@ -556,6 +711,10 @@ public class MainActivity extends Activity {
             btnCameraRes.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
+                    if (cameraClient.getProfile().supportsResolutionPicker) {
+                        showResolutionPicker();
+                        return;
+                    }
                     final boolean target1080p = !is1080pMode;
                     final int targetIndex = target1080p ? 1 : (camera4kIndex > 0 ? camera4kIndex : 0);
                     final String modeName = target1080p ? "1080P FHD" : "4K UHD";
@@ -700,6 +859,114 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** "Rec: 2560x1440P 60fps" from the cached cmd=3030 list and cmd=2002 index. */
+    private void updateResolutionLabel() {
+        if (btnCameraRes == null) return;
+        String name = NovatekCgi.movieSizeName(movieSizes, currentResIndex);
+        if (name != null) {
+            btnCameraRes.setText("Rec: " + name);
+        } else if (currentResIndex >= 0) {
+            btnCameraRes.setText("Rec: mode " + currentResIndex);
+        } else {
+            btnCameraRes.setText("Rec: resolution");
+        }
+    }
+
+    /** Read-only cmd=3030 / cmd=3014 query to label the resolution button. */
+    private void refreshResolutionOptions() {
+        cameraClient.queryResolutionOptions(new CameraClient.Callback<CameraClient.ResolutionInfo>() {
+            @Override
+            public void onSuccess(CameraClient.ResolutionInfo info) {
+                movieSizes = info.options;
+                if (info.currentIndex >= 0) currentResIndex = info.currentIndex;
+                updateResolutionLabel();
+            }
+
+            @Override
+            public void onError(Exception error) {
+                DebugLogger.log("MAIN", "Resolution list unavailable: " + error.getMessage());
+            }
+        });
+    }
+
+    /** VIOFO: list the camera's own cmd=3030 options and set the chosen one with cmd=2002. */
+    private void showResolutionPicker() {
+        btnCameraRes.setEnabled(false);
+        btnCameraRes.setText("Rec: loading...");
+        cameraClient.queryResolutionOptions(new CameraClient.Callback<CameraClient.ResolutionInfo>() {
+            @Override
+            public void onSuccess(final CameraClient.ResolutionInfo info) {
+                btnCameraRes.setEnabled(true);
+                movieSizes = info.options;
+                if (info.currentIndex >= 0) currentResIndex = info.currentIndex;
+                updateResolutionLabel();
+
+                final String[] names = new String[info.options.size()];
+                int checked = -1;
+                for (int i = 0; i < names.length; i++) {
+                    NovatekCgi.MovieSize ms = info.options.get(i);
+                    names[i] = ms.name;
+                    if (ms.index == currentResIndex) checked = i;
+                }
+                AlertDialog.Builder b = new AlertDialog.Builder(MainActivity.this);
+                b.setTitle("Recording resolution");
+                b.setSingleChoiceItems(names, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        dialog.dismiss();
+                        if (which < 0 || which >= info.options.size()) return;
+                        NovatekCgi.MovieSize chosen = info.options.get(which);
+                        if (chosen.index == currentResIndex) {
+                            Toast.makeText(MainActivity.this, "Already recording at " + chosen.name, Toast.LENGTH_SHORT).show();
+                            return;
+                        }
+                        applyResolution(chosen);
+                    }
+                });
+                b.setNegativeButton("Cancel", null);
+                b.show();
+            }
+
+            @Override
+            public void onError(Exception error) {
+                btnCameraRes.setEnabled(true);
+                updateResolutionLabel();
+                addDiagLog("Resolution list failed: " + error.getMessage());
+                Toast.makeText(MainActivity.this, "Could not read resolutions: " + error.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    /** Same sequence as the FITCAMX toggle: stop rec, cmd=3001&par=1, cmd=2002&par=N, resume rec. */
+    private void applyResolution(final NovatekCgi.MovieSize size) {
+        btnCameraRes.setEnabled(false);
+        btnCameraRes.setText("Setting " + size.name + "...");
+        cameraClient.setVideoResolution(size.index, new CameraClient.Callback<Boolean>() {
+            @Override
+            public void onSuccess(Boolean result) {
+                btnCameraRes.setEnabled(true);
+                currentResIndex = size.index;
+                updateResolutionLabel();
+                addDiagLog("Dashcam resolution set to " + size.name + " (cmd=2002 index " + size.index + ")");
+                Toast.makeText(MainActivity.this, "Camera resolution set to " + size.name, Toast.LENGTH_LONG).show();
+                // Re-read cmd=3014 so the label shows what the camera actually took
+                syncCameraSettings();
+                // The movie pipeline restarted: reconnect the live feed if it is on screen
+                if (layoutLiveMode != null && layoutLiveMode.getVisibility() == View.VISIBLE) {
+                    startLiveStream();
+                }
+            }
+
+            @Override
+            public void onError(Exception error) {
+                btnCameraRes.setEnabled(true);
+                updateResolutionLabel();
+                addDiagLog("Resolution change failed: " + error.getMessage());
+                Toast.makeText(MainActivity.this, "Resolution change: " + error.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+        });
+    }
+
     private void setGalleryFilter(int filter) {
         currentFilter = filter;
         if (btnFilterAll != null) btnFilterAll.setBackgroundColor(getResources().getColor(filter == 0 ? R.color.accent_blue : R.color.bg_button));
@@ -813,8 +1080,11 @@ public class MainActivity extends Activity {
 
             if (vlcPlayerManager != null) vlcPlayerManager.stopGalleryClip();
             // If liveSurface is already allocated, start stream; otherwise surfaceCreated() will start it once ready.
-            if (liveSurface != null && liveSurface.isValid()) {
+            // Either way the live-view sequence leaves playback mode and resumes recording.
+            if (liveSurface != null && liveSurface.isValid() && isConnected) {
                 startLiveStream();
+            } else if (cameraClient.isInPlaybackMode()) {
+                cameraClient.restoreMovieModeAndRecording(null);
             }
         } else {
             isStartingLive = false;
@@ -1234,12 +1504,22 @@ public class MainActivity extends Activity {
                 triggerUsbLogExport(true);
             }
         });
-        builder.setNegativeButton("View Wi-Fi Networks", new DialogInterface.OnClickListener() {
-            @Override
-            public void onClick(DialogInterface dialog, int which) {
-                showAvailableNetworksDialog();
-            }
-        });
+        if (connectionMode == CONN_WIFI) {
+            builder.setNegativeButton("View Wi-Fi Networks", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    showAvailableNetworksDialog();
+                }
+            });
+        } else {
+            // LAN mode: Wi-Fi scanning/joining is only reachable through the explicit handover choice
+            builder.setNegativeButton("Connection Options", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    showConnectionChoiceDialog(false);
+                }
+            });
+        }
         builder.show();
     }
 
@@ -1344,16 +1624,29 @@ public class MainActivity extends Activity {
         builder.show();
     }
 
+    private boolean wifiWasChanged() {
+        return wifiBridge != null && wifiBridge.hasActiveSession();
+    }
+
     private void showExitDialog() {
+        // Reboot needs the HMG-API root daemon; the standalone NEMESIS package has none.
+        final boolean canReboot = HmgapidClient.isAvailable();
+        final boolean wifiChanged = wifiWasChanged();
+        String exitWhat = wifiChanged ? "Restores Wi-Fi and returns to head unit menus." : "Returns to head unit menus (Wi-Fi was not changed).";
         AlertDialog.Builder builder = new AlertDialog.Builder(this);
         builder.setTitle("Exit FITCAMX");
-        builder.setMessage("Select an exit option:\n\n[Exit & Reboot]\nRestores Wi-Fi and reboots the head unit.\n\n[Exit]\nRestores Wi-Fi and returns to head unit menus.");
-        builder.setPositiveButton("Exit & Reboot", new DialogInterface.OnClickListener() {
-            @Override
-            public void onClick(DialogInterface dialog, int which) {
-                exitWithReboot();
-            }
-        });
+        if (canReboot) {
+            builder.setMessage("Select an exit option:\n\n[Exit & Reboot]\n" + (wifiChanged ? "Restores Wi-Fi and reboots" : "Reboots")
+                    + " the head unit.\n\n[Exit]\n" + exitWhat);
+            builder.setPositiveButton("Exit & Reboot", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    exitWithReboot();
+                }
+            });
+        } else {
+            builder.setMessage("[Exit]\n" + exitWhat);
+        }
         builder.setNeutralButton("Exit", new DialogInterface.OnClickListener() {
             @Override
             public void onClick(DialogInterface dialog, int which) {
@@ -1366,12 +1659,13 @@ public class MainActivity extends Activity {
 
     private void exitWithReboot() {
         DebugLogger.log("EXIT", "User selected Exit & Reboot");
-        Toast.makeText(this, "Restoring Wi-Fi and rebooting head unit...", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, wifiWasChanged() ? "Restoring Wi-Fi and rebooting head unit..." : "Rebooting head unit...", Toast.LENGTH_SHORT).show();
+        if (lanDiscovery != null) lanDiscovery.cancel();
         if (vlcPlayerManager != null) vlcPlayerManager.release();
         if (usbDownloader != null) usbDownloader.cancelDownload();
         if (cameraClient != null) cameraClient.setRecording(true, null);
 
-        if (wifiBridge != null) {
+        if (wifiWasChanged()) {
             wifiBridge.restoreAndExit();
         }
 
@@ -1428,15 +1722,36 @@ public class MainActivity extends Activity {
     }
 
     private void exitAndRestoreProjection() {
+        if (lanDiscovery != null) lanDiscovery.cancel();
         if (vlcPlayerManager != null) vlcPlayerManager.release();
         if (usbDownloader != null) usbDownloader.cancelDownload();
         if (cameraClient != null) cameraClient.setRecording(true, null);
 
-        Toast.makeText(this, "Restoring previous Wi-Fi state...", Toast.LENGTH_SHORT).show();
-        if (wifiBridge != null) {
+        // LAN mode never changed Wi-Fi, so there is nothing to restore
+        if (wifiWasChanged()) {
+            Toast.makeText(this, "Restoring previous Wi-Fi state...", Toast.LENGTH_SHORT).show();
             wifiBridge.restoreAndExit();
         }
         finish();
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        // Never leave the camera in playback mode (not recording) when the app is not on screen
+        if (cameraClient != null && cameraClient.isInPlaybackMode()) {
+            DebugLogger.log("MAIN", "App hidden while the camera is in playback mode: restoring movie mode and recording");
+            cameraClient.restoreMovieModeAndRecording(null);
+        }
+    }
+
+    @Override
+    protected void onRestart() {
+        super.onRestart();
+        // Back from the background on the gallery tab: onStop resumed recording, so re-enter playback
+        if (isConnected && layoutGalleryMode != null && layoutGalleryMode.getVisibility() == View.VISIBLE) {
+            loadGalleryClips();
+        }
     }
 
     @Override
@@ -1447,10 +1762,13 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (lanDiscovery != null) lanDiscovery.cancel();
+        if (connectionChoiceDialog != null) connectionChoiceDialog.dismiss();
         if (vlcPlayerManager != null) vlcPlayerManager.release();
         if (usbDownloader != null) usbDownloader.cancelDownload();
         if (cameraClient != null) cameraClient.setRecording(true, null);
-        if (wifiBridge != null) {
+        // restoreAndExit() is itself a no-op without a Wi-Fi handover; checked here as well
+        if (wifiWasChanged()) {
             wifiBridge.restoreAndExit();
         }
     }

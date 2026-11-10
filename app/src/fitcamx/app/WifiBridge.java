@@ -72,6 +72,8 @@ public class WifiBridge {
     private int scanAttempts = 0;
     private int authErrorCount = 0;
     private boolean isProbingCamera = false;
+    /** True once connectToDashcam() recorded the Wi-Fi state; restoreAndExit() is a no-op before that. */
+    private boolean sessionStarted = false;
     private final List<ScanResult> lastScanResults = new ArrayList<ScanResult>();
 
     public interface Listener {
@@ -102,6 +104,7 @@ public class WifiBridge {
      * 4. Begin active scanning and auto-connect
      */
     public void connectToDashcam() {
+        sessionStarted = true;
         isRestoring = false;
         isConnectingToTarget = false;
         targetSsid = null;
@@ -668,10 +671,21 @@ public class WifiBridge {
         return null;
     }
 
+    /** True if the camera Wi-Fi handover ran, i.e. there is Wi-Fi state to restore. */
+    public boolean hasActiveSession() {
+        return sessionStarted;
+    }
+
     /**
      * Restore the Wi-Fi state to exactly whatever it was before the app launched.
      */
     public void restoreAndExit() {
+        // LAN mode never starts a Wi-Fi session: there is nothing to restore, and the
+        // default "initial" state (Wi-Fi off, no hotspot) must not be applied.
+        if (!sessionStarted) {
+            DebugLogger.log("WIFI_RESTORE", "No Wi-Fi handover in this session: Wi-Fi left untouched");
+            return;
+        }
         if (isRestoring) return;
         isRestoring = true;
 
