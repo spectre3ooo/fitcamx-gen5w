@@ -1,0 +1,46 @@
+{
+  "id": "fitcamx-viofo",
+  "name": "Dashcam (VIOFO / FITCAMX)",
+  "version": "0.5.3-viofo2",
+  "hmgapi": ">=1.0.0",
+  "authors": [
+    "spectre3ooo (fork of lemoyneiv/fitcamx-gen5w)"
+  ],
+  "license": "AGPL-3.0",
+  "description": "Dashcam viewer for VIOFO A129 / FITCAMX on Gen5W. Finds the camera on the car's hotspot LAN (USB-tethered hotspot) without touching the head unit's Wi-Fi; camera Wi-Fi handover only on request. Live front/rear view, SD clip review, USB download, resolution picker.",
+  "live": true,
+  "apps": [
+    {
+      "package": "fitcamx.app",
+      "apk": "app/Fitcamx.apk"
+    }
+  ],
+  "services": [
+    {
+      "name": "reboot",
+      "script": "svc/reboot.sh",
+      "user": "root",
+      "start": "manual",
+      "restart": false
+    }
+  ],
+  "usb": [
+    "DashcamFootage",
+    "fitcamx",
+    "logs"
+  ],
+  "provides": {
+    "launcher": [
+      {
+        "title": "Dashcam",
+        "package": "fitcamx.app",
+        "class": ".MainActivity",
+        "icon": "icons/tile.png",
+        "icon_night": "icons/tile.png",
+        "icon_disabled": "icons/tile_disabled.png",
+        "icon_disabled_night": "icons/tile_disabled.png"
+      }
+    ]
+  },
+  "repo": "https://github.com/spectre3ooo/fitcamx-gen5w"
+}
