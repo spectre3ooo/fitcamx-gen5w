@@ -26,7 +26,8 @@ import java.util.concurrent.Executors;
 public class WifiBridge {
     private static final String TAG = "FitcamxWifi";
 
-    public static final String DEFAULT_PASSWORD = "12345678";
+    /** Factory default; the passphrase actually used comes from {@link CameraWifiPasswords}. */
+    public static final String DEFAULT_PASSWORD = CameraWifiPasswords.DEFAULT_PASSWORD;
 
     // Android AP state constants (hidden in API 19)
     public static final String WIFI_AP_STATE_CHANGED_ACTION = "android.net.wifi.WIFI_AP_STATE_CHANGED";
@@ -74,6 +75,8 @@ public class WifiBridge {
     private boolean isProbingCamera = false;
     /** True once connectToDashcam() recorded the Wi-Fi state; restoreAndExit() is a no-op before that. */
     private boolean sessionStarted = false;
+    private boolean authFailureReported = false;
+    private final CameraWifiPasswords passwords;
     private final List<ScanResult> lastScanResults = new ArrayList<ScanResult>();
 
     public interface Listener {
@@ -81,6 +84,8 @@ public class WifiBridge {
         void onConnected(String cameraIp, String ssid, CameraClient.SocType socType, int httpPort, String diagDetails);
         void onDisconnected();
         void onScanResultsUpdated(List<ScanResult> results);
+        /** The camera rejected the stored passphrase (reported once per connection attempt). */
+        void onAuthenticationFailed(String ssid);
     }
 
     private Listener listener;
@@ -90,6 +95,7 @@ public class WifiBridge {
         this.wifiManager = (WifiManager) this.context.getSystemService(Context.WIFI_SERVICE);
         this.handler = new Handler(Looper.getMainLooper());
         this.executor = Executors.newCachedThreadPool();
+        this.passwords = new CameraWifiPasswords(this.context);
     }
 
     public void setListener(Listener listener) {
@@ -348,7 +354,7 @@ public class WifiBridge {
             isConnectingToTarget = true;
             DebugLogger.log("WIFI_SCAN", "Matched target dashcam: " + targetMatch.SSID + " (" + targetMatch.level + " dBm)");
             notifyStatus("Found " + targetMatch.SSID + " (" + targetMatch.level + " dBm). Connecting...");
-            connectToSsid(targetMatch.SSID, DEFAULT_PASSWORD);
+            connectToSsid(targetMatch.SSID, passwords.get(targetMatch.SSID));
         } else {
             notifyStatus("Found " + lastScanResults.size() + " networks [" + sb.toString() + "]. Retrying for CAR_CAM_*...");
         }
@@ -360,10 +366,22 @@ public class WifiBridge {
         isConnectingToTarget = true;
         authErrorCount = 0;
         notifyStatus("Connecting to " + ssid + "...");
-        connectToSsid(ssid, password != null ? password : DEFAULT_PASSWORD);
+        connectToSsid(ssid, password != null ? password : passwords.get(ssid));
+    }
+
+    /** Retry the camera after the user entered a new passphrase (stored in CameraWifiPasswords). */
+    public void retryWithStoredPassword(String ssid) {
+        stopScanLoop();
+        targetSsid = ssid;
+        isConnectingToTarget = true;
+        authErrorCount = 0;
+        notifyStatus("Retrying " + ssid + " with the new password...");
+        connectToSsid(ssid, passwords.get(ssid));
     }
 
     private void connectToSsid(String ssid, String password) {
+        authFailureReported = false;
+        passwords.setLastSsid(ssid);
         WifiConfiguration conf = new WifiConfiguration();
         conf.SSID = "\"" + ssid + "\"";
         conf.preSharedKey = "\"" + password + "\"";
@@ -417,6 +435,16 @@ public class WifiBridge {
             if (authErrorCount >= 3) {
                 notifyStatus("Authentication failed for " + (targetSsid != null ? targetSsid : "dashcam") + ". Please check camera password.");
                 isConnectingToTarget = false;
+                if (!authFailureReported && targetSsid != null) {
+                    authFailureReported = true;
+                    final String failed = cleanSsid(targetSsid);
+                    handler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (listener != null && !isRestoring) listener.onAuthenticationFailed(failed);
+                        }
+                    });
+                }
             }
             return;
         }

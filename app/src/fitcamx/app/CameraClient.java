@@ -717,6 +717,24 @@ public class CameraClient {
         });
     }
 
+    /**
+     * Read-only cmd=3029: the camera's SSID and passphrase as {ssid, passphrase}, or null.
+     * The answer is never logged (it holds the Wi-Fi passphrase).
+     */
+    public void queryApCredentials(final Callback<String[]> callback) {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String xml = httpGetDirect(buildCgiUrl("3029", "par", null), 3500, false);
+                    postSuccess(callback, NovatekCgi.parseSsidPassphrase(xml));
+                } catch (Exception e) {
+                    postError(callback, new Exception("cmd=3029 failed"));
+                }
+            }
+        });
+    }
+
     // --- Low-level HTTP CGI methods ---
 
     public String sendCgiCommand(String cmd, String par) throws Exception {
@@ -724,6 +742,10 @@ public class CameraClient {
     }
 
     public String sendCgiCustom(String cmd, String paramKey, String paramVal) throws Exception {
+        return httpGetDirect(buildCgiUrl(cmd, paramKey, paramVal), 3500);
+    }
+
+    private String buildCgiUrl(String cmd, String paramKey, String paramVal) throws Exception {
         if (NovatekCgi.isForbidden(cmd, profile)) {
             DebugLogger.log("CAM_HTTP", "[BLOCKED] cmd=" + cmd + " is never sent (" + profile.displayName + ")");
             throw new Exception("cmd=" + cmd + " is blocked by this app");
@@ -737,11 +759,15 @@ public class CameraClient {
         if (paramVal != null && !paramVal.isEmpty()) {
             urlBuilder.append("&").append(paramKey).append("=").append(paramVal);
         }
-
-        return httpGetDirect(urlBuilder.toString(), 3500);
+        return urlBuilder.toString();
     }
 
     public static String httpGetDirect(String urlString, int timeoutMs) throws Exception {
+        return httpGetDirect(urlString, timeoutMs, true);
+    }
+
+    /** @param logBody false for answers holding secrets (cmd=3029): only status and timing are logged. */
+    public static String httpGetDirect(String urlString, int timeoutMs, boolean logBody) throws Exception {
         long start = System.currentTimeMillis();
         URL url = new URL(urlString);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
@@ -765,7 +791,7 @@ public class CameraClient {
                         r.close();
                     }
                 } catch (Exception ignored) {}
-                String msg = "HTTP " + code + " for " + url + " (" + elapsed + "ms) - " + errBody.toString().trim();
+                String msg = "HTTP " + code + " for " + url + " (" + elapsed + "ms) - " + (logBody ? errBody.toString().trim() : "(body hidden)");
                 DebugLogger.log("CAM_HTTP", "[FAIL] " + msg);
                 throw new Exception(msg);
             }
@@ -780,7 +806,8 @@ public class CameraClient {
             reader.close();
             elapsed = System.currentTimeMillis() - start;
             String result = sb.toString();
-            String preview = result.length() > 100 ? (result.substring(0, 100).replace("\n", " ") + "...") : result.replace("\n", " ");
+            String preview = !logBody ? "(" + result.length() + " bytes, hidden)"
+                    : result.length() > 100 ? (result.substring(0, 100).replace("\n", " ") + "...") : result.replace("\n", " ");
             DebugLogger.log("CAM_HTTP", "[OK " + code + "] (" + elapsed + "ms) " + urlString + " -> " + preview);
             return result;
         } catch (Exception e) {

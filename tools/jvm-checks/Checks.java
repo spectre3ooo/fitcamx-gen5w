@@ -1,9 +1,14 @@
 import fitcamx.app.AvcSps;
 import fitcamx.app.CameraProfile;
 import fitcamx.app.LanDiscovery;
+import fitcamx.app.Mp4Probe;
 import fitcamx.app.NovatekCgi;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.file.Files;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetAddress;
@@ -37,6 +42,8 @@ public class Checks {
         subnets();
         fakeCamera();
         sps();
+        mp4();
+        ap3029();
         System.out.println("OK: " + passed + " JVM checks passed");
     }
 
@@ -224,6 +231,162 @@ public class Checks {
         check(!AvcSps.fitsVpu("video/hevc", 1920, 1080), "hevc does not");
         check(!AvcSps.fitsVpu("video/notsupported", 1920, 1080), "notsupported does not");
         check(!AvcSps.fitsVpu("video/avc", 0, 0), "unknown size does not");
+    }
+
+    // ---------------------------------------------------------------- MP4 probe
+
+    static byte[] box(String type, byte[]... children) {
+        byte[] body = concat(children);
+        byte[] b = new byte[8 + body.length];
+        int n = b.length;
+        b[0] = (byte) (n >>> 24); b[1] = (byte) (n >>> 16); b[2] = (byte) (n >>> 8); b[3] = (byte) n;
+        for (int i = 0; i < 4; i++) b[4 + i] = (byte) type.charAt(i);
+        System.arraycopy(body, 0, b, 8, body.length);
+        return b;
+    }
+
+    /** stsd with one visual sample entry of the given fourcc and size (plus an mp4a track first if audioFirst). */
+    static byte[] moov(String fourcc, int w, int h, boolean audioFirst) {
+        byte[] entry = new byte[86];
+        int n = entry.length;
+        entry[0] = (byte) (n >>> 24); entry[1] = (byte) (n >>> 16); entry[2] = (byte) (n >>> 8); entry[3] = (byte) n;
+        for (int i = 0; i < 4; i++) entry[4 + i] = (byte) fourcc.charAt(i);
+        entry[32] = (byte) (w >>> 8); entry[33] = (byte) w; entry[34] = (byte) (h >>> 8); entry[35] = (byte) h;
+        byte[] stsd = box("stsd", new byte[] { 0, 0, 0, 0, 0, 0, 0, 1 }, entry);
+        byte[] video = box("trak", box("mdia", box("minf", box("stbl", stsd))));
+        byte[] audioEntry = new byte[36];
+        audioEntry[3] = 36; audioEntry[4] = 'm'; audioEntry[5] = 'p'; audioEntry[6] = '4'; audioEntry[7] = 'a';
+        audioEntry[32] = 0x12; audioEntry[34] = 0x34;   // must not be taken as a size
+        byte[] audio = box("trak", box("mdia", box("minf", box("stbl", box("stsd", new byte[] { 0, 0, 0, 0, 0, 0, 0, 1 }, audioEntry, new byte[16])))));
+        return box("moov", box("mvhd", new byte[100]), audioFirst ? audio : new byte[0], video, audioFirst ? new byte[0] : audio);
+    }
+
+    static byte[] file(int mdatBytes, byte[]... tail) {
+        return concat(box("ftyp", "isom".getBytes(), new byte[4], "isomavc1".getBytes()), box("mdat", new byte[mdatBytes]), concat(tail));
+    }
+
+    static Mp4Probe.RangeReader reader(final byte[] f) {
+        return new Mp4Probe.RangeReader() {
+            public byte[] read(long off, int len) {
+                int o = (int) Math.min(off, f.length);
+                return java.util.Arrays.copyOfRange(f, o, (int) Math.min(f.length, off + len));
+            }
+        };
+    }
+
+    static void mp4() throws Exception {
+        Mp4Probe.Result r = Mp4Probe.probe(reader(file(300000, moov("avc1", 2560, 1440, false))));
+        eq(Mp4Probe.VideoCodec.H264, r.codec, "moov at end: avc1");
+        eq(2560, r.width, "width");
+        eq(1440, r.height, "height");
+        check(Mp4Probe.isFullRateH264(r), "1440p H.264 plays full rate");
+        r = Mp4Probe.probe(reader(file(300000, moov("hvc1", 2560, 1440, true))));
+        eq(Mp4Probe.VideoCodec.HEVC, r.codec, "hvc1 after an audio track");
+        check(!Mp4Probe.isFullRateH264(r), "HEVC keeps the slideshow");
+        eq(Mp4Probe.VideoCodec.HEVC, Mp4Probe.probe(reader(file(1000, moov("hev1", 1920, 1080, false)))).codec, "hev1");
+        r = Mp4Probe.probe(reader(file(300000, box("free", new byte[40]), moov("avc1", 1920, 1080, false))));
+        eq(Mp4Probe.VideoCodec.H264, r.codec, "free box between mdat and moov");
+        r = Mp4Probe.probe(reader(concat(box("ftyp", new byte[16]), moov("avc1", 1280, 720, false), box("mdat", new byte[100000]))));
+        eq(Mp4Probe.VideoCodec.H264, r.codec, "fast-start moov in the head");
+        eq(1280, r.width, "fast-start width");
+        check(!Mp4Probe.isFullRateH264(new Mp4Probe.Result(Mp4Probe.VideoCodec.H264, "avc1", 3840, 2160)), "4K H.264 keeps the slideshow");
+        check(!Mp4Probe.isFullRateH264(null), "unknown keeps the slideshow");
+        check(!Mp4Probe.isFullRateH264(Mp4Probe.UNKNOWN), "UNKNOWN keeps the slideshow");
+
+        // 64-bit mdat size
+        byte[] big = box("mdat", new byte[8 + 200000]);
+        long n = big.length;
+        big[0] = 0; big[1] = 0; big[2] = 0; big[3] = 1;
+        for (int i = 0; i < 8; i++) big[8 + i] = (byte) (n >>> (56 - 8 * i));
+        eq(Mp4Probe.VideoCodec.H264, Mp4Probe.probe(reader(concat(box("ftyp", new byte[16]), big, moov("avc1", 1920, 1080, false)))).codec, "64-bit mdat size");
+
+        // malformed / open-ended / no moov / failing reader
+        byte[] open = concat(box("ftyp", new byte[16]), new byte[] { 0, 0, 0, 0, 'm', 'd', 'a', 't' }, new byte[1000]);
+        eq(Mp4Probe.VideoCodec.UNKNOWN, Mp4Probe.probe(reader(open)).codec, "size-0 mdat");
+        eq(Mp4Probe.VideoCodec.UNKNOWN, Mp4Probe.probe(reader(file(1000))).codec, "no moov");
+        eq(Mp4Probe.VideoCodec.UNKNOWN, Mp4Probe.probe(reader(new byte[] { 0, 0, 0, 3, 'f', 't', 'y', 'p' })).codec, "box size < 8");
+        eq(Mp4Probe.VideoCodec.UNKNOWN, Mp4Probe.probe(new Mp4Probe.RangeReader() {
+            public byte[] read(long o, int l) throws Exception { throw new Exception("network down"); }
+        }).codec, "reader failure");
+
+        // real camera moov boxes (first 1 KB of each)
+        String dir = System.getProperty("fixtures");
+        Object[][] real = {
+            { "20261109234210_074729R.moov.head", Mp4Probe.VideoCodec.H264, 1920, 1080 },
+            { "20261109235704_074732F.moov.head", Mp4Probe.VideoCodec.H264, 2560, 1440 },
+            { "20261108160421_074377F.moov.head", Mp4Probe.VideoCodec.HEVC, 2560, 1440 },
+        };
+        for (Object[] x : real) {
+            byte[] moov = Files.readAllBytes(new File(dir, (String) x[0]).toPath());
+            Mp4Probe.Result rr = Mp4Probe.findVideoSampleEntry(moov);
+            eq(x[1], rr.codec, x[0] + " codec");
+            eq(x[2], rr.width, x[0] + " width");
+            eq(x[3], rr.height, x[0] + " height");
+            // and as the tail of a file whose mdat pushes moov past the first 64 KB
+            eq(x[1], Mp4Probe.probe(reader(file(100000, moov))).codec, x[0] + " via probe");
+        }
+
+        // over HTTP with Range (206), a fake camera file server on localhost
+        final byte[] f = file(150000, moov("avc1", 2560, 1440, false));
+        final ServerSocket ss = new ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"));
+        final List<String> ranges = Collections.synchronizedList(new ArrayList<String>());
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                while (!ss.isClosed()) {
+                    try (Socket s = ss.accept()) {
+                        BufferedReader rd = new BufferedReader(new InputStreamReader(s.getInputStream(), "ISO-8859-1"));
+                        String line, range = null;
+                        rd.readLine();
+                        while ((line = rd.readLine()) != null && !line.isEmpty()) {
+                            if (line.toLowerCase().startsWith("range: bytes=")) range = line.substring(13);
+                        }
+                        ranges.add(String.valueOf(range));
+                        OutputStream o = s.getOutputStream();
+                        String[] p = range.split("-");
+                        int a = Integer.parseInt(p[0]);
+                        int b = Math.min(f.length - 1, Integer.parseInt(p[1]));
+                        o.write(("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + a + "-" + b + "/" + f.length
+                                + "\r\nContent-Length: " + (b - a + 1) + "\r\n\r\n").getBytes("ISO-8859-1"));
+                        o.write(f, a, b - a + 1);
+                    } catch (Exception e) {
+                        // closed
+                    }
+                }
+            }
+        });
+        t.setDaemon(true);
+        t.start();
+        String url = "http://127.0.0.1:" + ss.getLocalPort() + "/DCIM/Movie/2026_1110_120000_0001F.MP4";
+        r = Mp4Probe.probe(Mp4Probe.forSource(url));
+        eq(Mp4Probe.VideoCodec.H264, r.codec, "HTTP Range probe");
+        eq(2560, r.width, "HTTP Range probe width");
+        eq(2, ranges.size(), "two Range requests");
+        eq("0-65535", ranges.get(0), "head range");
+        ss.close();
+
+        // local file reader
+        File tmp = File.createTempFile("probe", ".mp4");
+        tmp.deleteOnExit();
+        try (FileOutputStream fo = new FileOutputStream(tmp)) { fo.write(file(90000, moov("hvc1", 2560, 1440, true))); }
+        eq(Mp4Probe.VideoCodec.HEVC, Mp4Probe.probe(Mp4Probe.forSource(tmp.getAbsolutePath())).codec, "local file probe");
+    }
+
+    static void ap3029() {
+        String x = "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<LIST>\n<SSID>VIOFO_A129_PLUS_1234</SSID>\n<PASSPHRASE>s3cret pass:1</PASSPHRASE>\n</LIST>\n";
+        String[] c = NovatekCgi.parseSsidPassphrase(x);
+        check(c != null, "3029 parsed");
+        eq("VIOFO_A129_PLUS_1234", c[0], "3029 ssid");
+        check("s3cret pass:1".equals(c[1]), "3029 passphrase kept verbatim");
+        eq(null, NovatekCgi.parseSsidPassphrase("<LIST><SSID>x</SSID></LIST>"), "3029 without passphrase");
+        eq(null, NovatekCgi.parseSsidPassphrase(null), "3029 null");
+        check(NovatekCgi.isCameraApSsid("VIOFO_A129_PLUS_1234"), "camera AP ssid");
+        check(NovatekCgi.isCameraApSsid("VIOFO-A129-5678"), "camera AP ssid with dash");
+        check(!NovatekCgi.isCameraApSsid("AwayTeam5816158"), "station ssid is not stored");
+        check(!NovatekCgi.isCameraApSsid("VIO"), "short");
+        check(!NovatekCgi.isCameraApSsid(null), "null ssid");
+        check(NovatekCgi.isValidWpaPassphrase("12345678"), "8 chars ok");
+        check(!NovatekCgi.isValidWpaPassphrase("1234567"), "7 chars rejected");
+        check(!NovatekCgi.isValidWpaPassphrase(new String(new char[64]).replace('\0', 'a')), "64 chars rejected");
     }
 
     /** A fake camera on 127.0.0.1 that records every request path. */

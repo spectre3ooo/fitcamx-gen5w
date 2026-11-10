@@ -121,6 +121,36 @@ public final class NovatekCgi {
         return out;
     }
 
+    /**
+     * SSID and passphrase from a cmd=3029 answer
+     * ({@code <LIST><SSID>..</SSID><PASSPHRASE>..</PASSPHRASE></LIST>}), or null.
+     * The passphrase must never be logged.
+     */
+    public static String[] parseSsidPassphrase(String xml) {
+        if (xml == null) return null;
+        Matcher ms = Pattern.compile("(?is)<SSID>(.*?)</SSID>").matcher(xml);
+        Matcher mp = Pattern.compile("(?is)<PASSPHRASE>(.*?)</PASSPHRASE>").matcher(xml);
+        if (!ms.find() || !mp.find()) return null;
+        String ssid = ms.group(1).trim();
+        String pass = mp.group(1);
+        if (ssid.isEmpty() || pass.isEmpty()) return null;
+        return new String[] { ssid, pass };
+    }
+
+    /**
+     * Whether a cmd=3029 SSID is the camera's own AP name. In station mode the A129 Plus
+     * answers with the station SSID plus a suffix (e.g. "AwayTeam5816158"), whose
+     * passphrase is the hotspot's, not the camera's: only "VIOFO..." names are kept.
+     */
+    public static boolean isCameraApSsid(String ssid) {
+        return ssid != null && ssid.regionMatches(true, 0, "VIOFO", 0, 5);
+    }
+
+    /** WPA2-PSK passphrase length rule (8..63 characters). */
+    public static boolean isValidWpaPassphrase(String pass) {
+        return pass != null && pass.length() >= 8 && pass.length() <= 63;
+    }
+
     /** Name for an index in a parsed 3030 list, or null. */
     public static String movieSizeName(List<MovieSize> sizes, int index) {
         if (sizes == null) return null;

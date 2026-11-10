@@ -11,12 +11,17 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Log;
+import android.text.InputType;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.AdapterView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.CompoundButton;
+import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -142,6 +147,11 @@ public class MainActivity extends Activity {
     private static final String PREF_HW_DECODE = "hw_avc_decode";
     private boolean hwDecodeEnabled = true;
     private HwAvcPlayer hwPlayer;
+    // Bumped on every gallery clip start / tab switch so a slow front-clip probe can't start a stale clip
+    private int galleryGeneration = 0;
+
+    // Camera AP passphrases per SSID (default 12345678; learned from cmd=3029 in LAN mode)
+    private CameraWifiPasswords cameraPasswords;
 
     private final List<ScanResult> cachedScanResults = new ArrayList<ScanResult>();
     private final LinkedList<String> diagHistory = new LinkedList<String>();
@@ -156,6 +166,7 @@ public class MainActivity extends Activity {
             initViews();
             setupListeners();
 
+            cameraPasswords = new CameraWifiPasswords(this);
             cameraClient = new CameraClient();
             usbDownloader = new UsbDownloader();
             wifiBridge = new WifiBridge(this);
@@ -199,6 +210,13 @@ public class MainActivity extends Activity {
                     if (results != null) {
                         cachedScanResults.addAll(results);
                     }
+                }
+
+                @Override
+                public void onAuthenticationFailed(String ssid) {
+                    if (isFinishing()) return;
+                    addDiagLog("Camera Wi-Fi rejected the password for " + ssid);
+                    showCameraPasswordDialog(ssid, true);
                 }
             });
 
@@ -251,6 +269,9 @@ public class MainActivity extends Activity {
         cameraClient.syncCarTime(null);
         ensureRecordingOnSync = (profile == CameraProfile.VIOFO_A129);
         syncCameraSettings();
+        if (connectionMode == CONN_LAN && profile == CameraProfile.VIOFO_A129) {
+            learnCameraPassword();
+        }
         if (profile.supportsResolutionPicker) {
             refreshResolutionOptions();
         }
@@ -1176,6 +1197,7 @@ public class MainActivity extends Activity {
     }
 
     private void switchTab(boolean showLive) {
+        galleryGeneration++;
         if (showLive) {
             btnTabLive.setBackgroundColor(getResources().getColor(R.color.accent_blue));
             btnTabGallery.setBackgroundColor(getResources().getColor(R.color.bg_button));
@@ -1427,6 +1449,7 @@ public class MainActivity extends Activity {
         if (surfaceGallery != null) {
             surfaceGallery.setVisibility(View.VISIBLE);
         }
+        galleryGeneration++;
         releaseHwPlayer();
         if (vlcPlayerManager != null) vlcPlayerManager.stopGalleryClip();
 
@@ -1557,11 +1580,40 @@ public class MainActivity extends Activity {
         self[0].start();
     }
 
-    /** LibVLC software path (front 1440p, HEVC, anything the hardware path rejects). */
-    private void playGalleryWithVlc(final ClipItem clip, String playUri) {
+    /**
+     * LibVLC software path (front 1440p, HEVC, anything the hardware path rejects). Front
+     * clips are probed first (two small Range reads of the moov): H.264 plays every frame,
+     * HEVC/unknown keeps the keyframe slideshow.
+     */
+    private void playGalleryWithVlc(final ClipItem clip, final String playUri) {
+        final boolean isFront = (clip != null) ? clip.isFront : true;
+        if (!isFront) {
+            startVlcGallery(clip, playUri, null);
+            return;
+        }
+        final int gen = galleryGeneration;
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long t0 = System.currentTimeMillis();
+                final Mp4Probe.Result info = Mp4Probe.probe(Mp4Probe.forSource(playUri));
+                DebugLogger.log("GALLERY", "Front clip codec: " + info + " (" + (System.currentTimeMillis() - t0) + " ms)");
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (gen != galleryGeneration || isFinishing()) return;   // another clip or tab since
+                        startVlcGallery(clip, playUri, info);
+                    }
+                });
+            }
+        }, "fitcamx-mp4-probe").start();
+    }
+
+    private void startVlcGallery(final ClipItem clip, String playUri, final Mp4Probe.Result frontInfo) {
         if (vlcPlayerManager != null && vlcPlayerManager.isInitialized()) {
             final boolean isFront = (clip != null) ? clip.isFront : true;
-            vlcPlayerManager.playGalleryClip(surfaceGallery, playUri, isFront, new VlcPlayerManager.GalleryListener() {
+            final boolean fullRate = isFront && Mp4Probe.isFullRateH264(frontInfo);
+            vlcPlayerManager.playGalleryClip(surfaceGallery, playUri, isFront, frontInfo, new VlcPlayerManager.GalleryListener() {
                 @Override
                 public void onPlaying() {
                     runOnUiThread(new Runnable() {
@@ -1569,7 +1621,7 @@ public class MainActivity extends Activity {
                         public void run() {
                             pbGalleryLoading.setVisibility(View.GONE);
                             btnPlayClip.setText("Pause");
-                            addDiagLog("VLC playing " + (isFront ? "front 4K slideshow (0.33x)" : "rear 1080p") + " preview");
+                            addDiagLog("VLC playing " + (fullRate ? "front H.264 full-rate" : isFront ? "front keyframe slideshow (0.33x)" : "rear") + " preview");
                         }
                     });
                 }
@@ -1735,23 +1787,147 @@ public class MainActivity extends Activity {
                 triggerUsbLogExport(true);
             }
         });
-        if (connectionMode == CONN_WIFI) {
-            builder.setNegativeButton("View Wi-Fi Networks", new DialogInterface.OnClickListener() {
-                @Override
-                public void onClick(DialogInterface dialog, int which) {
-                    showAvailableNetworksDialog();
-                }
-            });
-        } else {
-            // LAN mode: Wi-Fi scanning/joining is only reachable through the explicit handover choice
-            builder.setNegativeButton("Connection Options", new DialogInterface.OnClickListener() {
-                @Override
-                public void onClick(DialogInterface dialog, int which) {
-                    showConnectionChoiceDialog(false);
-                }
-            });
-        }
+        builder.setNegativeButton("More...", new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                showMoreOptionsDialog();
+            }
+        });
         builder.show();
+    }
+
+    /** Settings reachable from the diagnostics dialog. */
+    private void showMoreOptionsDialog() {
+        // LAN mode: Wi-Fi scanning/joining is only reachable through the explicit handover choice
+        final String first = connectionMode == CONN_WIFI ? "View Wi-Fi Networks" : "Connection Options";
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle("Options");
+        b.setItems(new String[] { first, "Camera Wi-Fi password" }, new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                if (which == 0) {
+                    if (connectionMode == CONN_WIFI) showAvailableNetworksDialog();
+                    else showConnectionChoiceDialog(false);
+                } else {
+                    showCameraPasswordDialog(null, false);
+                }
+            }
+        });
+        b.setNegativeButton("Close", null);
+        b.show();
+    }
+
+    /**
+     * Camera AP passphrase editor. {@code fromAuthFailure}: the camera rejected the stored
+     * one; OK saves and retries once, Cancel restores the head unit's Wi-Fi. Otherwise a
+     * manual edit for {@code ssid} (or the last camera SSID; the field is editable then).
+     * The passphrase is never logged.
+     */
+    private void showCameraPasswordDialog(final String ssid, final boolean fromAuthFailure) {
+        String knownSsid = ssid != null ? ssid : cameraPasswords.lastSsid();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = (int) (16 * getResources().getDisplayMetrics().density);
+        box.setPadding(pad, pad / 2, pad, 0);
+
+        final EditText ssidField = new EditText(this);
+        ssidField.setSingleLine(true);
+        ssidField.setHint("Camera Wi-Fi name (SSID), e.g. VIOFO_A129_PLUS_xxxx");
+        ssidField.setText(knownSsid != null ? knownSsid : "");
+        ssidField.setEnabled(ssid == null);
+        box.addView(ssidField);
+
+        final EditText passField = new EditText(this);
+        passField.setSingleLine(true);
+        passField.setHint("Camera Wi-Fi password");
+        passField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        passField.setText(cameraPasswords.get(knownSsid));
+        box.addView(passField);
+
+        CheckBox show = new CheckBox(this);
+        show.setText("Show password");
+        show.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                passField.setInputType(InputType.TYPE_CLASS_TEXT | (isChecked
+                        ? InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD : InputType.TYPE_TEXT_VARIATION_PASSWORD));
+                passField.setSelection(passField.getText().length());
+            }
+        });
+        box.addView(show);
+
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle(fromAuthFailure ? "Camera Wi-Fi password rejected" : "Camera Wi-Fi password");
+        if (fromAuthFailure) {
+            b.setMessage(ssid + " did not accept the password. Enter the camera's Wi-Fi password (set in the VIOFO app).");
+        }
+        b.setView(box);
+        b.setCancelable(false);
+        b.setPositiveButton(fromAuthFailure ? "Save & Retry" : "Save", new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                String targetSsid = ssidField.getText().toString().trim();
+                String pass = passField.getText().toString();
+                if (targetSsid.isEmpty() || !NovatekCgi.isValidWpaPassphrase(pass)) {
+                    Toast.makeText(MainActivity.this, "Enter the SSID and a password of 8 to 63 characters", Toast.LENGTH_LONG).show();
+                    showCameraPasswordDialog(ssid, fromAuthFailure);
+                    return;
+                }
+                cameraPasswords.set(targetSsid, pass);
+                addDiagLog("Camera Wi-Fi password saved for " + targetSsid);
+                if (fromAuthFailure) {
+                    wifiBridge.retryWithStoredPassword(targetSsid);
+                } else {
+                    Toast.makeText(MainActivity.this, "Password saved for " + targetSsid, Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+        b.setNegativeButton("Cancel", new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                if (fromAuthFailure) cancelWifiHandover();
+            }
+        });
+        b.show();
+    }
+
+    /** Give up on the camera's Wi-Fi: restore the head unit's Wi-Fi as Exit does. */
+    private void cancelWifiHandover() {
+        addDiagLog("Camera Wi-Fi cancelled: restoring the head unit's Wi-Fi");
+        if (wifiWasChanged()) wifiBridge.restoreAndExit();
+        connectionMode = CONN_NONE;
+        isConnected = false;
+        setConnectionStatus("Camera Wi-Fi cancelled; head unit Wi-Fi restored. Use Rescan to search the car's network.");
+    }
+
+    /**
+     * LAN mode, VIOFO: read the camera's AP passphrase with cmd=3029 (read-only) so the Wi-Fi
+     * handover works after the owner changed it. Only stored for a "VIOFO..." SSID: in station
+     * mode 3029 reports the hotspot's SSID (with a suffix) instead. Never logged.
+     */
+    private void learnCameraPassword() {
+        cameraClient.queryApCredentials(new CameraClient.Callback<String[]>() {
+            @Override
+            public void onSuccess(String[] creds) {
+                if (creds == null) {
+                    DebugLogger.log("MAIN", "cmd=3029 gave no SSID/passphrase");
+                } else if (!NovatekCgi.isCameraApSsid(creds[0])) {
+                    DebugLogger.log("MAIN", "cmd=3029 reports a station SSID, not the camera AP: passphrase not stored");
+                } else if (!NovatekCgi.isValidWpaPassphrase(creds[1])) {
+                    DebugLogger.log("MAIN", "cmd=3029 passphrase for " + creds[0] + " has an invalid length: not stored");
+                } else if (cameraPasswords.has(creds[0]) && cameraPasswords.get(creds[0]).equals(creds[1])) {
+                    DebugLogger.log("MAIN", "Camera Wi-Fi password for " + creds[0] + " already up to date");
+                } else {
+                    cameraPasswords.set(creds[0], creds[1]);
+                    addDiagLog("Learned the camera Wi-Fi password for " + creds[0] + " (cmd=3029)");
+                }
+            }
+
+            @Override
+            public void onError(Exception error) {
+                DebugLogger.log("MAIN", "Could not read the camera Wi-Fi password: " + error.getMessage());
+            }
+        });
     }
 
     private void showFullLogViewerDialog() {
@@ -1846,7 +2022,7 @@ public class MainActivity extends Activity {
                     ScanResult chosen = cachedScanResults.get(which);
                     if (chosen.SSID != null && !chosen.SSID.isEmpty()) {
                         Toast.makeText(MainActivity.this, "Connecting to " + chosen.SSID + "...", Toast.LENGTH_SHORT).show();
-                        wifiBridge.connectToSpecificSsid(chosen.SSID, WifiBridge.DEFAULT_PASSWORD);
+                        wifiBridge.connectToSpecificSsid(chosen.SSID, null);   // stored password for this SSID
                     }
                 }
             }
