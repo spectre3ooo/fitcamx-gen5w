@@ -15,4 +15,19 @@ cp "$R/packaging/hmgapi-viofo/mod.json" "$R/packaging/hmgapi-viofo/open.sh" "$S/
 cp "$R/mod/svc/reboot.sh" "$S/svc/"
 cp "$R"/mod/icons/*.png "$S/icons/"
 cp "$APK" "$S/app/Fitcamx.apk"
-python3 "$R/tools/sign.py" "$S" "$OUT" "$KEY" "$HMG"
+VER=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$R/packaging/hmgapi-viofo/mod.json")
+SIGNED=$OUT/fitcamx-viofo-v$VER.hmgapi.zip
+MARK=$(mktemp); trap 'rm -rf "$S" "$MARK"' EXIT
+# sign.py also wraps the mod as a NEMESIS package with HMG-API's mknemesismod.sh, whose
+# version rule rejects "-viofoN" versions. That last step is optional: the signed mod is
+# what HMG-API installs, so only fail when no fresh signed zip came out.
+if ! python3 "$R/tools/sign.py" "$S" "$OUT" "$KEY" "$HMG"; then
+    if [ -f "$SIGNED" ] && [ "$SIGNED" -nt "$MARK" ]; then
+        echo "note: NEMESIS wrapper not built (HMG-API's mknemesismod.sh rejects version $VER); signed mod is complete"
+    else
+        echo "build_hmgapi_mod: signing failed" >&2
+        exit 1
+    fi
+fi
+unzip -tq "$SIGNED"
+sha256sum "$SIGNED"
