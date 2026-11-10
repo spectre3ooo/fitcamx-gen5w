@@ -30,7 +30,8 @@ public final class NovatekCgi {
             "3032", // send station SSID:passphrase
             "3033", // switch Wi-Fi AP / station mode
             "4003", // delete one file
-            "4004"  // delete all files
+            "4004", // delete all files
+            "9222"  // VIOFO video codec (H.264 / H.265) switch
     )));
 
     /** Commands whose FITCAMX meaning differs on VIOFO (2011 = G-sensor sensitivity there). */
