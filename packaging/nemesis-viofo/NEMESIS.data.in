@@ -1,0 +1,17 @@
+[nemesis]
+version=1.1
+id=local.fitcamx-viofo
+name=FITCAMX Dashcam (VIOFO / LAN)
+type=application
+types=application
+package-version=@VERSION@
+short-desc="Dashcam viewer for VIOFO A129 / FITCAMX on the car's hotspot LAN"
+detailed-desc="FITCAMX Gen5W app @VERSION@ (fork with VIOFO A129 profile and LAN mode). Finds the dashcam on the head unit's existing networks (USB hotspot LAN) without Wi-Fi changes; the camera Wi-Fi handover is offered only on request. Standalone: no HMG-API needed (Exit & Reboot is hidden without it)."
+os=any
+models=any
+
+[app.0]
+kind=apk
+path=app/Fitcamx.apk
+package=fitcamx.app
+component=fitcamx.app/fitcamx.app.MainActivity
